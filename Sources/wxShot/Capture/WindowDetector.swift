@@ -44,7 +44,7 @@ enum WindowDetectionError: LocalizedError, Sendable {
     }
 }
 
-class WindowDetector {
+final class WindowDetector {
     private var windows: [DetectedWindow] = []
 
     /// Build an immutable window snapshot without touching AppKit screen state

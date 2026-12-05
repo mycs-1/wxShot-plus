@@ -1,8 +1,5 @@
 #!/bin/bash
-# 构建 wxShot.app（可选通用二进制 / Developer ID 签名 / DMG / 公证）。
-# 用法: scripts/build.sh [--universal] [--sign "Developer ID Application: …"] [--dmg] [--notarize] [--mas]
-# 默认：当前架构、ad-hoc 签名（本机可运行，不能分发）。
-# --mas：构建 Mac App Store 版（沙盒、编译标志 MAS、去掉自更新入口），签名用 "3rd Party Mac Developer Application"，另见 scripts/mas.sh。
+# 构建 wxShot.app（单模块全量 WMO -Osize 极小发布产物，支持 --universal / --sign / --dmg / --notarize / --mas）。
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; cd "$ROOT"
 
@@ -19,27 +16,53 @@ while [ $# -gt 0 ]; do
 done
 
 NAME="wxShot"
+APP_NAME="wxShot+"
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' Sources/wxShot/App/Info.plist)"
-BUILD_ARGS=(-c release --product "$NAME")
-[ "$UNIVERSAL" = 1 ] && BUILD_ARGS+=(--arch arm64 --arch x86_64)
-[ "$MAS" = 1 ] && BUILD_ARGS+=(-Xswiftc -DMAS)
+SDK="$(xcrun --show-sdk-path)"
+SWIFT_FILES=()
+while IFS= read -r f; do SWIFT_FILES+=("$f"); done < <(find Sources/wxShot -name '*.swift' | sort)
 
-echo "▶ swift build (${BUILD_ARGS[*]})"
-swift build "${BUILD_ARGS[@]}"
-BIN="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)"
+COMMON_FLAGS=(
+  -module-name "$NAME" -sdk "$SDK" -swift-version 5
+  -Osize -whole-module-optimization -gnone
+  -Xfrontend -disable-reflection-metadata
+  -Xfrontend -conditional-runtime-records
+  -Xfrontend -disable-async-frame-push-pop-metadata
+  -Xfrontend -disable-generic-metadata-prespecialization
+  -Xfrontend -internalize-at-link
+  -Xllvm -enable-machine-outliner=always
+  -Xlinker -dead_strip -Xlinker -x -Xlinker -S
+  -Xlinker -no_function_starts -Xlinker -no_data_in_code_info
+  -Xlinker -exported_symbol -Xlinker _main
+  -framework AppKit -framework ScreenCaptureKit -framework Vision
+  -framework CoreImage -framework CoreText -framework ImageIO
+  -framework UniformTypeIdentifiers -framework Carbon
+)
+[ "$MAS" = 1 ] && COMMON_FLAGS+=(-DMAS)
 
 OUT="dist"; [ "$MAS" = 1 ] && OUT="dist/mas"
-APP="$OUT/$NAME.app"
+APP="$OUT/$APP_NAME.app"
 rm -rf "$APP"; mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN/$NAME" "$APP/Contents/MacOS/$NAME"
+
+echo "▶ swiftc 单模块 WMO -Osize 构建"
+if [ "$UNIVERSAL" = 1 ]; then
+  swiftc "${SWIFT_FILES[@]}" "${COMMON_FLAGS[@]}" -target arm64-apple-macosx14.0 -o "$OUT/$NAME.arm64"
+  swiftc "${SWIFT_FILES[@]}" "${COMMON_FLAGS[@]}" -target x86_64-apple-macosx14.0 -o "$OUT/$NAME.x86_64"
+  lipo -create -output "$APP/Contents/MacOS/$NAME" "$OUT/$NAME.arm64" "$OUT/$NAME.x86_64"
+  rm -f "$OUT/$NAME.arm64" "$OUT/$NAME.x86_64"
+else
+  ARCH="$(uname -m)"
+  swiftc "${SWIFT_FILES[@]}" "${COMMON_FLAGS[@]}" -target "${ARCH}-apple-macosx14.0" -o "$APP/Contents/MacOS/$NAME"
+fi
+strip "$APP/Contents/MacOS/$NAME"
+
 cp Sources/wxShot/App/Info.plist "$APP/Contents/Info.plist"
 [ -n "${BUILD_NUMBER:-}" ] && /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" "$APP/Contents/Info.plist"
+plutil -convert binary1 "$APP/Contents/Info.plist"
 
-# 本地化与 SwiftPM 资源包（PermissionFlow 的授权面板需要 Bundle.module，缺了会在首次弹面板时崩溃）
-for lproj in Resources/*.lproj; do cp -R "$lproj" "$APP/Contents/Resources/"; done
-FOUND=0
-for b in "$BIN"/*_PermissionFlow.bundle; do [ -d "$b" ] && cp -R "$b" "$APP/Contents/Resources/" && FOUND=1; done
-[ "$FOUND" = 1 ] || { echo "error: 找不到 PermissionFlow 资源包，授权面板会崩溃" >&2; exit 1; }
+for lproj in Resources/*.lproj; do
+  cp -R "$lproj" "$APP/Contents/Resources/"
+done
 
 echo "▶ 图标"
 [ -f dist/AppIcon.icns ] || swift scripts/make_icon.swift "viewfinder" "messages" dist/AppIcon.icns
@@ -60,8 +83,8 @@ echo "   架构: $(lipo -archs "$APP/Contents/MacOS/$NAME")"
 
 if [ "$DMG" = 1 ]; then
   STAGE="$OUT/.dmg-stage"; rm -rf "$STAGE"; mkdir -p "$STAGE"; cp -R "$APP" "$STAGE/"; ln -s /Applications "$STAGE/Applications"
-  DMG_PATH="$OUT/$NAME.dmg"; rm -f "$DMG_PATH"
-  hdiutil create -volname "$NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
+  DMG_PATH="$OUT/$APP_NAME.dmg"; rm -f "$DMG_PATH"
+  hdiutil create -volname "$APP_NAME" -srcfolder "$STAGE" -ov -format UDZO "$DMG_PATH" >/dev/null
   rm -rf "$STAGE"
   [ "$SIGN" != "-" ] && codesign --force --sign "$SIGN" --timestamp "$DMG_PATH"
   [ "$NOTARIZE" = 1 ] && { echo "▶ 公证并盖章 DMG"; scripts/notarize.sh "$DMG_PATH"; }

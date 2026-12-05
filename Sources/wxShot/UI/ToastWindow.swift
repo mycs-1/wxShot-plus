@@ -1,6 +1,6 @@
 import AppKit
 
-class ToastWindow: NSPanel {
+final class ToastWindow: NSPanel {
     private static var current: ToastWindow?
 
     static var captureExcludedWindowNumbers: [CGWindowID] {
@@ -123,7 +123,7 @@ class ToastWindow: NSPanel {
     }
 }
 
-private class ToastContentView: NSView {
+private final class ToastContentView: NSView {
     private let message: String
 
     init(frame: NSRect, message: String) {

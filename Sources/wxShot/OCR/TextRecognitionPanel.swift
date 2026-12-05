@@ -26,30 +26,18 @@ final class TextRecognitionPanel: NSPanel {
     private var clickMonitor: Any?
     private var keyMonitor: Any?
     private var recognizedText = ""
-    private let translates: Bool
-    private var translationProvider: TranslationSessionProviding?
 
-    /// `translate: true` runs the recognized text through on-device translation into the system language.
-    #if DEBUG
-    static var debugContent: NSView? { current?.contentView }
-    #endif
-
-    static func present(image: NSImage, anchorRect: NSRect, screen: NSScreen, translate: Bool = false) {
+    static func present(image: NSImage, anchorRect: NSRect, screen: NSScreen) {
         current?.close()
-        if translate, TranslationBridge.makeProvider() == nil {
-            ToastWindow.show(message: L10n.wxTranslateUnsupported, on: screen, duration: 3.0)
-            return
-        }
-        let panel = TextRecognitionPanel(image: image, anchorRect: anchorRect, screen: screen, translate: translate)
+        let panel = TextRecognitionPanel(image: image, anchorRect: anchorRect, screen: screen)
         current = panel
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         panel.startRecognition()
     }
 
-    private init(image: NSImage, anchorRect: NSRect, screen: NSScreen, translate: Bool) {
+    private init(image: NSImage, anchorRect: NSRect, screen: NSScreen) {
         screenshot = image
-        translates = translate
         let size = Self.panelSize(for: image.size, screen: screen)
         super.init(
             contentRect: NSRect(origin: .zero, size: size),
@@ -57,7 +45,7 @@ final class TextRecognitionPanel: NSPanel {
             backing: .buffered,
             defer: false
         )
-        title = translate ? L10n.wxTranslateHeader : L10n.ocrTextHeader
+        title = L10n.ocrTextHeader
         titlebarAppearsTransparent = true
         isReleasedWhenClosed = false
         level = .floating
@@ -76,7 +64,6 @@ final class TextRecognitionPanel: NSPanel {
 
     override func close() {
         ocrTask?.cancel()
-        translationProvider?.cancel()
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor); self.clickMonitor = nil }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
         if Self.current === self { Self.current = nil }
@@ -230,32 +217,7 @@ final class TextRecognitionPanel: NSPanel {
         ocrTask = Task { [weak self] in
             let text = await OCRService.recognize(image: image)
             guard !Task.isCancelled else { return }
-            if await self?.translates == true, !text.isEmpty {
-                await self?.translateAndShow(text)
-            } else {
-                await MainActor.run { self?.showResult(text) }
-            }
-        }
-    }
-
-    @MainActor
-    private func translateAndShow(_ text: String) async {
-        statusLabel.stringValue = L10n.wxTranslating
-        guard let provider = TranslationBridge.makeProvider(), let host = contentView else {
-            showResult("")
-            return
-        }
-        translationProvider = provider
-        // The SwiftUI bridge only runs while its view sits in a window.
-        provider.hostView.frame = NSRect(x: 0, y: 0, width: 1, height: 1)
-        host.addSubview(provider.hostView)
-        do {
-            let translated = try await provider.translate(text: text, targetIdentifier: TranslationBridge.targetIdentifier)
-            showResult(translated)
-        } catch is CancellationError {
-            return
-        } catch {
-            statusLabel.stringValue = L10n.wxTranslateFailed
+            await MainActor.run { self?.showResult(text) }
         }
     }
 

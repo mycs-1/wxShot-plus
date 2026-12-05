@@ -1,5 +1,4 @@
 import AppKit
-import PermissionFlow
 
 /// First-run welcome and permission guide. It is also what opens when the shortcut is pressed before screen recording
 /// has been allowed.
@@ -10,12 +9,6 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     private let grantButton = NSButton()
     private let startButton = NSButton()
     private var pollTimer: Timer?
-    private lazy var permissionFlow = PermissionFlow.makeController(
-        configuration: PermissionFlowConfiguration(
-            requiredAppURLs: [Bundle.main.bundleURL],
-            localeIdentifier: Defaults.language.lprojName
-        )
-    )
 
     var isVisible: Bool { window?.isVisible == true }
 
@@ -27,7 +20,7 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
             defer: false
         )
         window.isReleasedWhenClosed = false
-        window.title = "wxShot"
+        window.title = "wxShot+"
         super.init(window: window)
         window.delegate = self
         buildContent()
@@ -49,7 +42,6 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
     func windowWillClose(_ notification: Notification) {
         pollTimer?.invalidate()
         pollTimer = nil
-        permissionFlow.closePanel()
     }
 
     private func buildContent() {
@@ -113,15 +105,12 @@ final class OnboardingWindowController: NSWindowController, NSWindowDelegate {
         startButton.isEnabled = granted
     }
 
+    static let screenRecordingSettingsURL = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!
+
     @objc private func grantClicked() {
-        // Registers wxShot in the Screen Recording list, then walks the user through switching it on.
-        _ = CGRequestScreenCaptureAccess()
-        permissionFlow.setLocaleIdentifier(Defaults.language.lprojName)
-        permissionFlow.authorize(
-            pane: .screenRecording,
-            suggestedAppURLs: [Bundle.main.bundleURL],
-            sourceFrameInScreen: window.map { $0.convertToScreen(grantButton.convert(grantButton.bounds, to: nil)) }
-        )
+        // Open System Settings directly without invoking CGRequestScreenCaptureAccess(),
+        // which otherwise pops a redundant macOS modal alert on top of System Settings.
+        NSWorkspace.shared.open(Self.screenRecordingSettingsURL)
     }
 
     @objc private func startClicked() {

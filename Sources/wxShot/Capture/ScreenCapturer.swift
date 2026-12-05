@@ -2,359 +2,84 @@ import AppKit
 import ScreenCaptureKit
 
 struct ScreenCapturer {
-    /// - Parameter excludingWindowNumbers: window numbers (`NSWindow.windowNumber`)
-    ///   to omit from the capture — used so wxShot's own scroll-capture chrome
-    ///   (e.g. the on-screen hint toast) is never baked into a captured frame.
-    static func capture(
-        rect: CGRect,
-        screen: NSScreen,
-        excludingWindowNumbers: [CGWindowID] = [],
-        timeout: TimeInterval? = nil,
-        preparedContent: SCShareableContent? = nil
-    ) -> NSImage? {
-        guard rect.width > 0, rect.height > 0 else { return nil }
-        let excludedWindowNumbers = effectiveExcludedWindowNumbers(excludingWindowNumbers)
-        let requestedDisplayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
-        let screenScale = screen.backingScaleFactor
-
-        let resultBox = CaptureResultBox()
-        let semaphore = DispatchSemaphore(value: 0)
-
-        // The headless agent entrypoint calls this bridge on the process main
-        // thread. A regular Task inherits that executor and cannot start while
-        // the main thread is blocked by the semaphore below.
-        let task = Task.detached {
-            do {
-                let image = try await captureAsync(
-                    rect: rect,
-                    requestedDisplayID: requestedDisplayID,
-                    screenScale: screenScale,
-                    excludingWindowNumbers: excludedWindowNumbers,
-                    preparedContent: preparedContent
-                )
-                resultBox.set(image)
-            } catch {}
-            semaphore.signal()
-        }
-
-        if let timeout {
-            let waitResult = semaphore.wait(timeout: .now() + .milliseconds(max(1, Int(timeout * 1000))))
-            if waitResult == .timedOut {
-                task.cancel()
-                return nil
-            }
-        } else {
-            semaphore.wait()
-        }
-        return resultBox.get()
-    }
-
-    /// Enumerating shareable content costs tens of milliseconds, which matters when a caller captures many frames in a
-    /// row (scroll capture). Fetch it once and pass it back through `preparedContent`.
-    static func prepareShareableContent(timeout: TimeInterval = 3) -> SCShareableContent? {
-        final class Box: @unchecked Sendable { var value: SCShareableContent? }
-        let box = Box()
-        let semaphore = DispatchSemaphore(value: 0)
-        let task = Task.detached {
-            box.value = try? await SCShareableContent.current
-            semaphore.signal()
-        }
-        if semaphore.wait(timeout: .now() + timeout) == .timedOut {
-            task.cancel()
-            return nil
-        }
-        return box.value
-    }
-
-    private static func effectiveExcludedWindowNumbers(_ windowNumbers: [CGWindowID]) -> [CGWindowID] {
-        var seen = Set<CGWindowID>()
-        return (windowNumbers + ToastWindow.captureExcludedWindowNumbers).filter { windowNumber in
-            windowNumber > 0 && seen.insert(windowNumber).inserted
-        }
-    }
-
-    /// Synchronous bridge retained for the headless agent command, which runs
-    /// capture work outside the interactive overlay path.
-    static func capture(
-        windowID: CGWindowID,
-        pointSize: NSSize? = nil,
-        timeout: TimeInterval? = nil
-    ) -> NSImage? {
-        let resultBox = CaptureResultBox()
-        let semaphore = DispatchSemaphore(value: 0)
-
-        let task = Task.detached {
-            do {
-                let image = try await captureWindowAsync(windowID: windowID, pointSize: pointSize)
-                resultBox.set(image)
-            } catch {}
-            semaphore.signal()
-        }
-
-        if let timeout {
-            let waitResult = semaphore.wait(timeout: .now() + .milliseconds(max(1, Int(timeout * 1000))))
-            if waitResult == .timedOut {
-                task.cancel()
-                return nil
-            }
-        } else {
-            semaphore.wait()
-        }
-        return resultBox.get()
-    }
-
-    static func isEffectivelyTransparent(_ image: NSImage, alphaThreshold: UInt8 = 3) -> Bool {
-        guard let cgImage = image.cgImagePreservingBacking() else { return false }
-
-        switch cgImage.alphaInfo {
-        case .none, .noneSkipFirst, .noneSkipLast:
-            return false
-        default:
-            break
-        }
-
-        let width = cgImage.width
-        let height = cgImage.height
-        guard width > 0, height > 0 else { return true }
-
-        let sampleMaxDimension = 32
-        let sampleScale = min(
-            1,
-            CGFloat(sampleMaxDimension) / CGFloat(max(width, height))
-        )
-        let sampleWidth = max(1, Int(ceil(CGFloat(width) * sampleScale)))
-        let sampleHeight = max(1, Int(ceil(CGFloat(height) * sampleScale)))
-        let bytesPerPixel = 4
-        let bytesPerRow = sampleWidth * bytesPerPixel
-        var rgba = [UInt8](repeating: 0, count: bytesPerRow * sampleHeight)
-
-        let drewImage = rgba.withUnsafeMutableBytes { ptr -> Bool in
-            guard let context = CGContext(
-                data: ptr.baseAddress,
-                width: sampleWidth,
-                height: sampleHeight,
-                bitsPerComponent: 8,
-                bytesPerRow: bytesPerRow,
-                space: CGColorSpaceCreateDeviceRGB(),
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-            ) else {
-                return false
-            }
-
-            context.interpolationQuality = .medium
-            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: sampleWidth, height: sampleHeight))
-            return true
-        }
-
-        guard drewImage else { return false }
-
-        for index in stride(from: 3, to: rgba.count, by: bytesPerPixel) {
-            if rgba[index] > alphaThreshold {
-                return false
-            }
-        }
-        return true
-    }
-
-    private static func captureAsync(
-        rect: CGRect,
-        requestedDisplayID: CGDirectDisplayID?,
-        screenScale: CGFloat,
-        excludingWindowNumbers: [CGWindowID],
-        preparedContent: SCShareableContent? = nil
-    ) async throws -> NSImage? {
-        let content: SCShareableContent
-        if let preparedContent {
-            content = preparedContent
-        } else {
-            content = try await SCShareableContent.current
-        }
-        let excludedWindows = excludingWindowNumbers.isEmpty
-            ? []
-            : content.windows.filter { excludingWindowNumbers.contains($0.windowID) }
-
-        // Find the matching SCDisplay for this screen
-        guard let display = content.displays.first(where: { display in
-            display.displayID == requestedDisplayID
-        }) else {
-            // Fallback: use first display
-            guard let display = content.displays.first else { return nil }
-            return try await captureDisplay(
-                display,
-                rect: rect,
-                scale: screenScale,
-                excludingWindows: excludedWindows
-            )
-        }
-
-        return try await captureDisplay(
-            display,
-            rect: rect,
-            scale: screenScale,
-            excludingWindows: excludedWindows
-        )
-    }
-
-    static func captureWindowAsync(
-        windowID: CGWindowID,
-        pointSize: NSSize?,
-        preparedContent: SCShareableContent? = nil
-    ) async throws -> NSImage? {
-        let content: SCShareableContent
-        if let preparedContent {
-            content = preparedContent
-        } else {
-            content = try await SCShareableContent.current
-        }
-        guard let window = content.windows.first(where: { $0.windowID == windowID }) else {
-            return nil
-        }
-
-        let filter = SCContentFilter(desktopIndependentWindow: window)
-        let scale = max(CGFloat(filter.pointPixelScale), 1)
-        let contentSize = filter.contentRect.size
-
-        // Backing-store dimensions come from the ScreenCaptureKit content rect,
-        // not from `pointSize`. `pointSize` is the overlay selection rect — a
-        // separately measured quantity (CGWindowList frame vs ScreenCaptureKit
-        // contentRect) that diverges from the real window content by sub-point
-        // rounding and titlebar handling, most visibly on browsers. Tagging the
-        // NSImage with it left the logical size larger than its backing pixels,
-        // so rendering/export exposed a transparent strip on the right edge
-        // (issue #135). `windowImage(from:scale:)` now derives the logical size
-        // from the captured CGImage's own pixel dimensions, so the image is
-        // always self-consistent at the display scale. `pointSize` is retained
-        // on the signature only for call-site stability.
-        let pixelWidth = max(Int(ceil(contentSize.width * scale)), 1)
-        let pixelHeight = max(Int(ceil(contentSize.height * scale)), 1)
-
-        let config = SCStreamConfiguration()
-        config.width = pixelWidth
-        config.height = pixelHeight
-        config.capturesAudio = false
-        config.showsCursor = false
-        config.captureResolution = .best
-        config.ignoreShadowsSingleWindow = true
-        config.shouldBeOpaque = false
-        config.queueDepth = 1
-
-        let image = try await SCScreenshotManager.captureImage(
-            contentFilter: filter,
-            configuration: config
-        )
-
-        return windowImage(from: image, scale: scale)
-    }
-
-    /// Wrap a captured window `CGImage` in an `NSImage` whose logical size is
-    /// derived from the image's own backing pixel dimensions (not from any
-    /// overlay selection rect), so it is always self-consistent at `scale`:
-    /// rendered at its logical size, it reproduces exactly its pixel count,
-    /// with no edge overhang into transparent space (issue #135, browser
-    /// auto-snap right blank strip). Tagging from the actual `CGImage` width
-    /// — rather than the requested `config.width` — also stays correct if
-    /// ScreenCaptureKit ever returns a pixel count that differs from the
-    /// request (e.g. under `captureResolution = .best`).
-    static func windowImage(from cgImage: CGImage, scale: CGFloat) -> NSImage {
-        let imageSize = NSSize(
-            width: logicalSize(forPixelWidth: cgImage.width, scale: scale),
-            height: logicalSize(forPixelWidth: cgImage.height, scale: scale)
-        )
-        return NSImage(cgImage: cgImage, size: imageSize)
-    }
-
-    /// Convert a backing-store pixel extent to the logical (point) extent that
-    /// maps onto exactly that many pixels at `scale` — the inverse of the
-    /// `ceil(points * scale)` rounding used to size a window capture. Tagging
-    /// an `NSImage` with sizes produced by this helper keeps it self-consistent:
-    /// rendered at its logical size at `scale`, it reproduces exactly its
-    /// backing pixel count, so no edge overhangs into transparent space.
-    static func logicalSize(forPixelWidth pixelWidth: Int, scale: CGFloat) -> CGFloat {
-        CGFloat(max(pixelWidth, 0)) / max(scale, 1)
-    }
-
-    private static func captureDisplay(
-        _ display: SCDisplay,
-        rect: CGRect,
-        scale: CGFloat,
-        excludingWindows: [SCWindow]
-    ) async throws -> NSImage? {
-        let filter = SCContentFilter(display: display, excludingWindows: excludingWindows)
-        let scale = max(scale, 1)
-
-        // sourceRect must be in the display's local coordinate space (top-left
-        // origin of *this* display), not the global CG coordinate space. For
-        // extended displays whose CGDisplayBounds origin is non-zero, passing
-        // the global rect captures the wrong region (or nothing).
-        let displayBounds = CGDisplayBounds(display.displayID)
-        let localRect = CGRect(
-            x: rect.origin.x - displayBounds.origin.x,
-            y: rect.origin.y - displayBounds.origin.y,
-            width: rect.width,
-            height: rect.height
-        )
-
-        let config = SCStreamConfiguration()
-        config.ignoreShadowsDisplay = false
-        config.ignoreShadowsSingleWindow = false
-        config.sourceRect = localRect
-        config.width = max(Int(ceil(rect.width * scale)), 1)
-        config.height = max(Int(ceil(rect.height * scale)), 1)
-        config.capturesAudio = false
-        config.showsCursor = false
-
-        let image = try await SCScreenshotManager.captureImage(
-            contentFilter: filter,
-            configuration: config
-        )
-
-        return NSImage(cgImage: image, size: NSSize(width: rect.width, height: rect.height))
-    }
-
-    /// Crop a region from a pre-captured full-screen CGImage (e.g. from CGDisplayCreateImage).
-    static func crop(from snapshot: CGImage, captureRect: CGRect, screen: NSScreen) -> NSImage? {
-        guard captureRect.width > 0, captureRect.height > 0 else { return nil }
-        guard let displayID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
-            return nil
-        }
-        let displayBounds = CGDisplayBounds(displayID)
-
-        // Convert global CG rect to display-local coordinates
-        let localRect = CGRect(
-            x: captureRect.origin.x - displayBounds.origin.x,
-            y: captureRect.origin.y - displayBounds.origin.y,
-            width: captureRect.width,
-            height: captureRect.height
-        )
-
-        // Scale to image pixel coordinates (Retina)
-        let scaleX = CGFloat(snapshot.width) / displayBounds.width
-        let scaleY = CGFloat(snapshot.height) / displayBounds.height
-        let imageRect = CGRect(
-            x: localRect.origin.x * scaleX,
-            y: localRect.origin.y * scaleY,
-            width: localRect.width * scaleX,
-            height: localRect.height * scaleY
-        )
-
-        guard let cropped = snapshot.cropping(to: imageRect) else { return nil }
-        return NSImage(cgImage: cropped, size: NSSize(width: captureRect.width, height: captureRect.height))
-    }
-
-    private final class CaptureResultBox: @unchecked Sendable {
+    private final class Box<T>: @unchecked Sendable {
         private let lock = NSLock()
-        private var image: NSImage?
+        private var val: T?
+        func set(_ v: T?) { lock.withLock { val = v } }
+        func get() -> T? { lock.withLock { val } }
+    }
 
-        func set(_ image: NSImage?) {
-            lock.lock()
-            self.image = image
-            lock.unlock()
+    static func capture(
+        rect: CGRect, screen: NSScreen, excludingWindowNumbers: [CGWindowID] = [],
+        timeout: TimeInterval? = nil, preparedContent: SCShareableContent? = nil
+    ) -> NSImage? {
+        guard rect.width > 0, rect.height > 0, AppPermissions.screenRecordingGranted else { return nil }
+        let excluded = Set((excludingWindowNumbers + ToastWindow.captureExcludedWindowNumbers).filter { $0 > 0 })
+        let reqID = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID
+        let scale = max(screen.backingScaleFactor, 1)
+        let box = Box<NSImage>()
+        let sem = DispatchSemaphore(value: 0)
+        let task = Task.detached {
+            do {
+                let content = try await (preparedContent != nil ? preparedContent! : SCShareableContent.current)
+                guard let display = content.displays.first(where: { $0.displayID == reqID }) ?? content.displays.first else {
+                    sem.signal(); return
+                }
+                let exWins = excluded.isEmpty ? [] : content.windows.filter { excluded.contains($0.windowID) }
+                let db = CGDisplayBounds(display.displayID)
+                let filter = SCContentFilter(display: display, excludingWindows: exWins)
+                let effectiveScale = max(scale, CGFloat(filter.pointPixelScale))
+                let cfg = SCStreamConfiguration()
+                cfg.ignoreShadowsDisplay = false; cfg.ignoreShadowsSingleWindow = false
+                cfg.captureResolution = .best; cfg.scalesToFit = false
+                cfg.pixelFormat = kCVPixelFormatType_32BGRA
+                cfg.sourceRect = CGRect(x: rect.origin.x - db.origin.x, y: rect.origin.y - db.origin.y, width: rect.width, height: rect.height)
+                cfg.width = max(Int(round(rect.width * effectiveScale)), 1)
+                cfg.height = max(Int(round(rect.height * effectiveScale)), 1)
+                cfg.capturesAudio = false; cfg.showsCursor = false
+                let cg = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+                box.set(Self.retinaImage(from: cg, scale: effectiveScale))
+            } catch {}
+            sem.signal()
         }
+        if let timeout {
+            if sem.wait(timeout: .now() + .milliseconds(max(1, Int(timeout * 1000)))) == .timedOut { task.cancel(); return nil }
+        } else { sem.wait() }
+        return box.get()
+    }
 
-        func get() -> NSImage? {
-            lock.lock()
-            defer { lock.unlock() }
-            return image
-        }
+    static func prepareShareableContent(timeout: TimeInterval = 3) -> SCShareableContent? {
+        guard AppPermissions.screenRecordingGranted else { return nil }
+        let box = Box<SCShareableContent>(), sem = DispatchSemaphore(value: 0)
+        let task = Task.detached { box.set(try? await SCShareableContent.current); sem.signal() }
+        if sem.wait(timeout: .now() + timeout) == .timedOut { task.cancel(); return nil }
+        return box.get()
+    }
+
+    static func crop(from snapshot: CGImage, captureRect: CGRect, screen: NSScreen) -> NSImage? {
+        guard captureRect.width > 0, captureRect.height > 0,
+              let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else { return nil }
+        let db = CGDisplayBounds(id)
+        let sx = CGFloat(snapshot.width) / db.width, sy = CGFloat(snapshot.height) / db.height
+        let fullBounds = CGRect(x: 0, y: 0, width: snapshot.width, height: snapshot.height)
+        let cropRect = CGRect(x: (captureRect.origin.x - db.origin.x) * sx, y: (captureRect.origin.y - db.origin.y) * sy,
+                              width: captureRect.width * sx, height: captureRect.height * sy).integral.intersection(fullBounds)
+        guard !cropRect.isNull, cropRect.width >= 1, cropRect.height >= 1,
+              let cg = snapshot.cropping(to: cropRect) else { return nil }
+        let pointSize = NSSize(width: CGFloat(cg.width) / sx, height: CGFloat(cg.height) / sy)
+        return retinaImage(from: cg, pointSize: pointSize)
+    }
+
+    static func retinaImage(from cg: CGImage, scale: CGFloat) -> NSImage {
+        let s = max(scale, 1)
+        return retinaImage(from: cg, pointSize: NSSize(width: CGFloat(cg.width) / s, height: CGFloat(cg.height) / s))
+    }
+
+    static func retinaImage(from cg: CGImage, pointSize: NSSize) -> NSImage {
+        let rep = NSBitmapImageRep(cgImage: cg)
+        rep.size = pointSize
+        let img = NSImage(size: pointSize)
+        img.addRepresentation(rep)
+        return img
     }
 }

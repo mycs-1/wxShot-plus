@@ -1,6 +1,6 @@
 import AppKit
 
-class CursorChipWindow: NSPanel {
+final class CursorChipWindow: NSPanel {
     private var globalMonitor: Any?
     private var localMonitor: Any?
     private let chipView: ChipView
@@ -61,7 +61,7 @@ class CursorChipWindow: NSPanel {
     }
 }
 
-private class ChipView: NSView {
+private final class ChipView: NSView {
     private static let minWidth: CGFloat = 240
     private static let maxWidth: CGFloat = 560
     private static let height: CGFloat = 32

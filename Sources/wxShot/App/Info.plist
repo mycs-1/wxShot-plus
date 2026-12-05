@@ -5,7 +5,7 @@
 	<key>CFBundleDevelopmentRegion</key>
 	<string>en</string>
 	<key>CFBundleDisplayName</key>
-	<string>wxShot</string>
+	<string>wxShot+</string>
 	<key>CFBundleExecutable</key>
 	<string>wxShot</string>
 	<key>CFBundleIconFile</key>
@@ -18,15 +18,9 @@
 	<array>
 		<string>en</string>
 		<string>zh-Hans</string>
-		<string>zh-Hant</string>
-		<string>ja</string>
-		<string>ko</string>
-		<string>fr</string>
-		<string>ru</string>
-		<string>vi</string>
 	</array>
 	<key>CFBundleName</key>
-	<string>wxShot</string>
+	<string>wxShot+</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -46,6 +40,6 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSScreenCaptureUsageDescription</key>
-	<string>wxShot needs screen recording access to capture the area you select. Nothing is recorded or uploaded.</string>
+	<string>wxShot+ needs screen recording access to capture the area you select. Nothing is recorded or uploaded.</string>
 </dict>
 </plist>

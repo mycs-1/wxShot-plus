@@ -42,7 +42,8 @@ struct MosaicTool {
                 y: clamped.minY * CGFloat(cgImage.height) / imageSize.height,
                 width: clamped.width * scale,
                 height: clamped.height * CGFloat(cgImage.height) / imageSize.height
-            )
+            ).integral
+            guard region.width >= 1, region.height >= 1 else { return nil }
             let radius = CGFloat(Defaults.normalizedMosaicBlurRadius(Double(blurRadius)))
             let blurred = ciImage.clampedToExtent().applyingFilter(
                 "CIGaussianBlur",

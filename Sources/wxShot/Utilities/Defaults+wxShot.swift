@@ -2,14 +2,26 @@ import Foundation
 
 extension Defaults {
     static var weChatPolicy: WeChatPolicy {
-        get { WeChatPolicy(rawValue: defaults.string(forKey: "weChatPolicy") ?? "") ?? .auto }
+        get { WeChatPolicy(rawValue: defaults.string(forKey: "weChatPolicy") ?? "") ?? .alwaysUs }
         set { defaults.set(newValue.rawValue, forKey: "weChatPolicy") }
     }
 
-    /// Anonymous survival statistics (install id, version, OS, language, WeChat running state). On by default, can be turned off.
+    /// Anonymous survival statistics disabled by default for local builds.
     static var telemetryEnabled: Bool {
-        get { defaults.object(forKey: "telemetryEnabled") == nil ? true : defaults.bool(forKey: "telemetryEnabled") }
+        get { defaults.object(forKey: "telemetryEnabled") == nil ? false : defaults.bool(forKey: "telemetryEnabled") }
         set { defaults.set(newValue, forKey: "telemetryEnabled") }
+    }
+
+    static var overlayTranslationSource: OverlayTranslationSource {
+        get {
+            OverlayTranslationSource(rawValue: defaults.string(forKey: "overlayTranslationSource") ?? "")
+                ?? .domesticFirst
+        }
+        set {
+            defaults.set(newValue.rawValue, forKey: "overlayTranslationSource")
+            OverlayTranslationService.resetRuntimeCaches()
+            OverlayTranslationService.prewarmConnection(preference: newValue)
+        }
     }
 
     static var onboardingCompleted: Bool {

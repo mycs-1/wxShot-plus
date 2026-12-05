@@ -13,6 +13,6 @@ enum FilenameTemplate {
         let formatter = DateFormatter()
         formatter.locale = Locale(identifier: "en_US_POSIX")
         formatter.dateFormat = "yyyy-MM-dd 'at' HH.mm.ss"
-        return "wxShot \(formatter.string(from: date)).\(fileExtension)"
+        return "wxShot+ \(formatter.string(from: date)).\(fileExtension)"
     }
 }
