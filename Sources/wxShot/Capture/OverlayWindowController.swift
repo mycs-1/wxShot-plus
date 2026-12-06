@@ -118,6 +118,7 @@ final class OverlayWindowController {
         guard gen == presentationGeneration, !sessionEnded, !snapshotCaptureFinished else { return }
         switch event {
         case .image(let id, let img):
+            if let activeScreen, id != Self.displayID(of: activeScreen) { return }
             screenSnapshots[id] = img
             if magnifierLensPanel != nil { refreshMagnifierLensPanelContent() }
             if let sv = selectionViewsByDisplayID[id] { sv.setBackgroundSnapshot(cgImage: img, pointSize: sv.bounds.size) }
@@ -265,10 +266,6 @@ final class OverlayWindowController {
         windows.removeAll(); screenSnapshots.removeAll(); selectionViewsByDisplayID.removeAll()
         expectedSnapshotDisplayIDs.removeAll(); failedSnapshotDisplayIDs.removeAll()
         snapshotCaptureFinished = false; activeScreen = nil; editController = nil
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30) {
-            ScreenSnapshotProvider.shared.invalidateCache()
-            OverlayTranslationService.purgeIdleMemory(maxIdleSeconds: 25)
-        }
     }
 
     private func convertToScreenRect(_ viewRect: NSRect, view: NSView) -> NSRect {
@@ -340,6 +337,10 @@ extension OverlayWindowController: SelectionViewDelegate {
         windows.filter { $0 != window }.forEach { $0.orderOut(nil) }
         if cursorWasPushed, !cursorPopped { NSCursor.pop(); cursorPopped = true }
         guard let id = Self.displayID(of: screen) else { finishSelectionCaptureFailure(); return }
+        screenSnapshots = screenSnapshots.filter { $0.key == id }
+        for (otherID, otherView) in selectionViewsByDisplayID where otherID != id {
+            otherView.backgroundSnapshot = nil
+        }
         let req = PendingSelection(rect: rect, screenRect: screenRect, captureRect: cgRect, screen: screen,
                                    selectionView: sv, displayID: id, isWindowSelection: isWindowSelection)
         guard presetImage == nil else { presentInitialSelection(req, preSnapshot: nil); return }

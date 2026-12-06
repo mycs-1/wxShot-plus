@@ -711,16 +711,17 @@ enum OverlayTranslationRenderer {
         if item.lineCount <= 1 {
             return prepareSingleLine(item: item, rawRect: rawRect, eraseRect: eraseRect,
                                      opticalCenterY: bounds.minY + item.opticalMidYNorm * bounds.height,
-                                     maxExpandW: maxExpandW, baseFontSize: baseFontSize, weight: weight, bounds: bounds)
+                                     maxExpandW: maxExpandW, safeMaxX: safeMaxX, baseFontSize: baseFontSize, weight: weight, bounds: bounds)
         } else {
             return prepareMultiLine(item: item, rawRect: rawRect, eraseRect: eraseRect,
-                                    maxExpandW: maxExpandW, safeMinY: safeMinY, baseFontSize: baseFontSize, weight: weight, bounds: bounds)
+                                    maxExpandW: maxExpandW, safeMaxX: safeMaxX, safeMinY: safeMinY,
+                                    baseFontSize: baseFontSize, weight: weight, bounds: bounds)
         }
     }
 
     private static func prepareSingleLine(
         item: TranslatedOverlayItem, rawRect: CGRect, eraseRect: CGRect, opticalCenterY: CGFloat,
-        maxExpandW: CGFloat, baseFontSize: CGFloat, weight: NSFont.Weight, bounds: NSRect
+        maxExpandW: CGFloat, safeMaxX: CGFloat, baseFontSize: CGFloat, weight: NSFont.Weight, bounds: NSRect
     ) -> PreparedDraw {
         let minFont = min(baseFontSize, max(8.5, baseFontSize * 0.72))
         var chosenSize = baseFontSize
@@ -731,9 +732,9 @@ enum OverlayTranslationRenderer {
         }
 
         let targetW = min(maxExpandW, max(rawRect.width, ceil(width) + 2))
-        let patchRight = min(bounds.maxX, max(eraseRect.maxX, rawRect.minX + targetW + 2))
+        let patchRight = min(bounds.maxX, safeMaxX, max(eraseRect.maxX, rawRect.minX + targetW))
         let patchRect = CGRect(x: eraseRect.minX, y: eraseRect.minY,
-                               width: max(eraseRect.width, patchRight - eraseRect.minX), height: eraseRect.height).intersection(bounds)
+                               width: patchRight - eraseRect.minX, height: eraseRect.height).intersection(bounds)
 
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: chosenSize, weight: weight),
@@ -760,7 +761,7 @@ enum OverlayTranslationRenderer {
 
     private static func prepareMultiLine(
         item: TranslatedOverlayItem, rawRect: CGRect, eraseRect: CGRect, maxExpandW: CGFloat,
-        safeMinY: CGFloat, baseFontSize: CGFloat, weight: NSFont.Weight, bounds: NSRect
+        safeMaxX: CGFloat, safeMinY: CGFloat, baseFontSize: CGFloat, weight: NSFont.Weight, bounds: NSRect
     ) -> PreparedDraw? {
         let minFont = min(baseFontSize, max(8.5, baseFontSize * 0.68))
         let drawW = max(rawRect.width, min(maxExpandW, rawRect.width * 1.12))
@@ -778,9 +779,9 @@ enum OverlayTranslationRenderer {
 
         let neededH = min(maxH, max(rawRect.height, ceil(size.height) + 4))
         let patchMinY = max(bounds.minY, min(eraseRect.minY, rawRect.maxY - neededH - 2))
-        let patchRight = min(bounds.maxX, max(eraseRect.maxX, rawRect.minX + drawW + 2))
+        let patchRight = min(bounds.maxX, safeMaxX, max(eraseRect.maxX, rawRect.minX + drawW))
         let patchRect = CGRect(x: eraseRect.minX, y: patchMinY,
-                               width: max(eraseRect.width, patchRight - eraseRect.minX),
+                               width: patchRight - eraseRect.minX,
                                height: max(eraseRect.height, eraseRect.maxY - patchMinY)).intersection(bounds)
 
         let textRect = CGRect(x: rawRect.minX, y: max(patchRect.minY, rawRect.maxY - neededH),

@@ -745,6 +745,7 @@ final class EditWindowController {
         if !canvasView.translationOverlayItems.isEmpty {
             canvasView.isTranslationOverlayVisible = true; toolbars.forEach { $0.setTranslateActive(true) }; return
         }
+        let deadline = DispatchTime.now() + .milliseconds(1900)
         guard let baseImage = canvasView.resolveBaseImageForEditing() else { ToastWindow.show(message: L10n.ocrNoText, on: screen); return }
         let pendingPrefetch = (prefetchedOCRRect == captureRect) ? prefetchedOCRTask : nil
         prefetchDebounceWork?.cancel(); prefetchDebounceWork = nil
@@ -755,17 +756,23 @@ final class EditWindowController {
         inPlaceTranslationTask?.cancel()
         inPlaceTranslationTask = Task { @MainActor [weak self] in
             do {
-                let precomputed: [RecognizedTextLine]?
-                if let pendingPrefetch {
-                    precomputed = await withTaskCancellationHandler {
-                        await pendingPrefetch.value
-                    } onCancel: {
-                        pendingPrefetch.cancel()
+                let now = DispatchTime.now()
+                guard now < deadline else { throw AsyncDeadline.TimedOut() }
+                let remaining = Double(deadline.uptimeNanoseconds - now.uptimeNanoseconds) / 1_000_000_000
+                let items = try await AsyncDeadline.run(seconds: remaining) {
+                    let precomputed: [RecognizedTextLine]?
+                    if let pendingPrefetch {
+                        precomputed = await withTaskCancellationHandler {
+                            await pendingPrefetch.value
+                        } onCancel: {
+                            pendingPrefetch.cancel()
+                        }
+                    } else {
+                        precomputed = nil
                     }
-                } else {
-                    precomputed = nil
+                    try Task.checkCancellation()
+                    return try await OverlayTranslationService.translateOverlay(image: baseImage, precomputedFragments: precomputed)
                 }
-                let items = try await OverlayTranslationService.translateOverlay(image: baseImage, precomputedFragments: precomputed)
                 guard let self, self.isTranslatingInPlace, !Task.isCancelled else { return }
                 self.isTranslatingInPlace = false; self.inPlaceTranslationTask = nil; ToastWindow.dismiss()
                 guard !items.isEmpty else {
@@ -779,7 +786,8 @@ final class EditWindowController {
                 guard let self, self.isTranslatingInPlace, !Task.isCancelled else { return }
                 self.isTranslatingInPlace = false; self.inPlaceTranslationTask = nil
                 self.toolbars.forEach { $0.setTranslateActive(false) }; ToastWindow.dismiss()
-                ToastWindow.show(message: "\(L10n.ocrTranslateFailedPrefix)：\(error.localizedDescription)", on: self.screen, centerAnchor: center, duration: 2.5)
+                let reason = error is AsyncDeadline.TimedOut ? URLError(.timedOut).localizedDescription : error.localizedDescription
+                ToastWindow.show(message: "\(L10n.ocrTranslateFailedPrefix)：\(reason)", on: self.screen, centerAnchor: center, duration: 2.5)
             }
         }
     }

@@ -21,9 +21,10 @@ final class ScreenSnapshotProvider: @unchecked Sendable {
 
     private let lock = NSLock()
     private var cachedContent: SCShareableContent?
-    private var cachedAt: CFAbsoluteTime = 0
     private let cacheTTL: TimeInterval = 30
     private var epoch = 0
+    private var cacheVersion = 0
+    private var cacheEviction: DispatchWorkItem?
     private let permissionCheck: @Sendable () -> Bool
     private let fetchContent: @Sendable () async throws -> SCShareableContent
 
@@ -38,7 +39,7 @@ final class ScreenSnapshotProvider: @unchecked Sendable {
     }
 
     func invalidateCache() {
-        lock.withLock { epoch += 1; cachedContent = nil; cachedAt = 0 }
+        lock.withLock { epoch += 1; clearCache() }
     }
 
     func prewarm() {
@@ -48,7 +49,7 @@ final class ScreenSnapshotProvider: @unchecked Sendable {
     }
 
     func invalidateAndPrewarm(displayIDs: Set<CGDirectDisplayID>) {
-        let ep = lock.withLock { epoch += 1; cachedContent = nil; return epoch }
+        let ep = lock.withLock { epoch += 1; clearCache(); return epoch }
         guard permissionCheck() else { return }
         Task.detached(priority: .utility) { _ = try? await self.content(required: displayIDs, epoch: ep) }
     }
@@ -65,18 +66,22 @@ final class ScreenSnapshotProvider: @unchecked Sendable {
     }
 
     @discardableResult
-    func capture(targets: [ScreenSnapshotTarget], eventHandler: @escaping (ScreenSnapshotEvent) -> Void) -> ScreenSnapshotCancellation {
+    func capture(
+        targets: [ScreenSnapshotTarget], excludingWindowNumbers: [CGWindowID] = [],
+        eventHandler: @escaping (ScreenSnapshotEvent) -> Void
+    ) -> ScreenSnapshotCancellation {
         let ep = lock.withLock { epoch }
         let reqIDs = Set(targets.map(\.displayID))
+        let excluded = Set(excludingWindowNumbers)
         let delivery = Delivery(eventHandler)
         let task = Task.detached(priority: .userInitiated) {
             guard !Task.isCancelled else { return }
             do {
-                let content = try await self.content(required: reqIDs, epoch: ep)
+                let content = try await self.content(required: reqIDs, requiredWindows: excluded, epoch: ep)
                 guard !Task.isCancelled else { return }
                 await withTaskGroup(of: ScreenSnapshotEvent.self) { group in
                     for target in targets {
-                        group.addTask { await Self.captureOne(target: target, content: content) }
+                        group.addTask { await Self.captureOne(target: target, content: content, excluded: excluded) }
                     }
                     for await ev in group {
                         if Task.isCancelled { group.cancelAll(); return }
@@ -95,27 +100,57 @@ final class ScreenSnapshotProvider: @unchecked Sendable {
         }
     }
 
-    private func content(required: Set<CGDirectDisplayID>, epoch ep: Int) async throws -> SCShareableContent {
-        guard permissionCheck() else { throw CancellationError() }
-        let now = CFAbsoluteTimeGetCurrent()
-        if let cached = lock.withLock({ () -> SCShareableContent? in
-            guard epoch == ep, let c = cachedContent else { return nil }
-            if now - cachedAt > cacheTTL { cachedContent = nil; cachedAt = 0; return nil }
-            return c
-        }), required.isSubset(of: Set(cached.displays.map(\.displayID))) {
-            return cached
+    private func clearCache() {
+        cacheVersion += 1
+        cacheEviction?.cancel(); cacheEviction = nil
+        cachedContent = nil
+    }
+
+    private func scheduleCacheEviction() {
+        cacheEviction?.cancel()
+        cacheVersion += 1
+        let version = cacheVersion
+        let work = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.lock.withLock {
+                if self.cacheVersion == version { self.clearCache() }
+            }
         }
+        cacheEviction = work
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + cacheTTL, execute: work)
+    }
+
+    private func content(
+        required: Set<CGDirectDisplayID>, requiredWindows: Set<CGWindowID> = [], epoch ep: Int
+    ) async throws -> SCShareableContent {
+        guard permissionCheck() else { throw CancellationError() }
+        if let cached = lock.withLock({ () -> SCShareableContent? in
+            guard epoch == ep, let c = cachedContent,
+                  required.isSubset(of: Set(c.displays.map(\.displayID))),
+                  requiredWindows.isEmpty || requiredWindows.isSubset(of: Set(c.windows.map(\.windowID))) else { return nil }
+            scheduleCacheEviction()
+            return c
+        }) { return cached }
         let fresh = try await fetchContent()
-        lock.withLock { if epoch == ep { cachedContent = fresh; cachedAt = CFAbsoluteTimeGetCurrent() } }
+        try Task.checkCancellation()
+        lock.withLock {
+            if epoch == ep {
+                cachedContent = fresh
+                scheduleCacheEviction()
+            }
+        }
         return fresh
     }
 
-    private static func captureOne(target: ScreenSnapshotTarget, content: SCShareableContent) async -> ScreenSnapshotEvent {
-        guard target.bounds.width > 0, target.bounds.height > 0, target.scale > 0,
+    private static func captureOne(
+        target: ScreenSnapshotTarget, content: SCShareableContent, excluded: Set<CGWindowID>
+    ) async -> ScreenSnapshotEvent {
+        guard !Task.isCancelled, target.bounds.width > 0, target.bounds.height > 0, target.scale > 0,
               let display = content.displays.first(where: { $0.displayID == target.displayID }) else {
             return .failure(displayID: target.displayID, error: CancellationError())
         }
-        let filter = SCContentFilter(display: display, excludingWindows: [])
+        let windows = excluded.isEmpty ? [] : content.windows.filter { excluded.contains($0.windowID) }
+        let filter = SCContentFilter(display: display, excludingWindows: windows)
         let effectiveScale = max(target.scale, CGFloat(filter.pointPixelScale))
         let mode = CGDisplayCopyDisplayMode(target.displayID)
         let nativeW = mode.map { max($0.pixelWidth, Int(round(target.bounds.width * effectiveScale))) } ?? Int(round(target.bounds.width * effectiveScale))

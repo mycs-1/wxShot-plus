@@ -70,30 +70,60 @@ enum OverlayTranslationService {
         private var inFlightBingToken: Task<BingToken, Error>?
         private var phraseCache: [String: String] = [:]
         private var lastCacheTouch: Date = .distantPast
+        private var phraseEviction: DispatchWorkItem?
+        private var phraseVersion = 0
 
         func cachedTranslation(source: String, target: String, preference: OverlayTranslationSource) -> String? {
             lock.lock(); defer { lock.unlock() }
             if let hit = phraseCache["\(preference.rawValue)|\(target)|\(source)"] {
-                lastCacheTouch = Date()
+                schedulePhraseEviction()
                 return hit
             }
             return nil
         }
         func storeTranslations(_ pairs: [(String, String)], target: String, preference: OverlayTranslationSource) {
+            let wantChinese = OverlayTranslationService.isChineseTarget(target)
+            let valid = pairs.filter { OverlayTranslationService.isValidTranslation($0.0, $0.1, wantChinese: wantChinese) }
+            guard !valid.isEmpty else { return }
             lock.lock(); defer { lock.unlock() }
-            if phraseCache.count > 128 { phraseCache.removeAll(keepingCapacity: false) }
-            for (s, d) in pairs where !d.isEmpty { phraseCache["\(preference.rawValue)|\(target)|\(s)"] = d }
-            if !pairs.isEmpty { lastCacheTouch = Date() }
+            for (s, d) in valid {
+                if phraseCache.count >= 128 { phraseCache.removeAll(keepingCapacity: false) }
+                phraseCache["\(preference.rawValue)|\(target)|\(s)"] = d
+            }
+            schedulePhraseEviction()
+        }
+        private func schedulePhraseEviction() {
+            lastCacheTouch = Date()
+            phraseEviction?.cancel()
+            phraseVersion += 1
+            let version = phraseVersion
+            let work = DispatchWorkItem { [weak self] in
+                guard let self else { return }
+                let evicted = self.lock.withLock {
+                    guard self.phraseVersion == version else { return false }
+                    self.clearPhrases()
+                    return true
+                }
+                if evicted { OverlayTranslationService.ephemeralSession.flush {} }
+            }
+            phraseEviction = work
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 25, execute: work)
+        }
+        private func clearPhrases() {
+            phraseVersion += 1
+            phraseEviction?.cancel(); phraseEviction = nil
+            phraseCache.removeAll(keepingCapacity: false)
+            lastCacheTouch = .distantPast
         }
         func purgeIfIdle(maxIdleSeconds: TimeInterval = 60, now: Date = Date()) -> Bool {
             lock.lock(); defer { lock.unlock() }
             guard !phraseCache.isEmpty, now.timeIntervalSince(lastCacheTouch) >= maxIdleSeconds else { return false }
-            phraseCache.removeAll(keepingCapacity: false)
+            clearPhrases()
             return true
         }
         func resetAll() {
             let oldTask: Task<BingToken, Error>? = lock.withLock {
-                googleCooldownUntil = nil; bingToken = nil; phraseCache.removeAll(keepingCapacity: false); lastCacheTouch = .distantPast
+                googleCooldownUntil = nil; bingToken = nil; clearPhrases()
                 let t = inFlightBingToken; inFlightBingToken = nil; return t
             }
             oldTask?.cancel()
@@ -120,6 +150,7 @@ enum OverlayTranslationService {
         }
         /// Single-flight Bing token acquisition: concurrent micro-batches share ONE `/translator` fetch.
         func acquireBingToken(fetcher: @escaping @Sendable () async throws -> BingToken) async throws -> (BingToken, Int) {
+            try Task.checkCancellation()
             if let cached = nextBingToken() { return cached }
             let task: Task<BingToken, Error> = lock.withLock {
                 if let existing = inFlightBingToken { return existing }
@@ -128,18 +159,22 @@ enum OverlayTranslationService {
                 return created
             }
             do {
-                let fresh = try await task.value
-                return lock.withLock {
-                    if bingToken == nil || bingToken?.token != fresh.token {
+                // A cancelled waiter leaves immediately. The shared fetch can still serve other batches.
+                let fresh = try await AsyncDeadline.run(seconds: 10) { try await task.value }
+                try Task.checkCancellation()
+                return try lock.withLock {
+                    if inFlightBingToken == task {
+                        inFlightBingToken = nil
                         bingToken = fresh
                     }
-                    if inFlightBingToken == task { inFlightBingToken = nil }
-                    var cur = bingToken ?? fresh
+                    guard var cur = bingToken else { throw CancellationError() }
                     cur.sequence += 1; bingToken = cur
                     return (cur, cur.sequence)
                 }
             } catch {
-                lock.withLock { if inFlightBingToken == task { inFlightBingToken = nil } }
+                if !Task.isCancelled && !(error is AsyncDeadline.TimedOut) {
+                    lock.withLock { if inFlightBingToken == task { inFlightBingToken = nil } }
+                }
                 throw error
             }
         }
@@ -194,6 +229,7 @@ enum OverlayTranslationService {
         precomputedFragments: [RecognizedTextLine]? = nil,
         transport: @escaping HTTPTransport = defaultTransport
     ) async throws -> [TranslatedOverlayItem] {
+        try Task.checkCancellation()
         guard let pixelBuffer = OverlayPixelBuffer(nsImage: image) else { throw OverlayTranslationError.imageUnavailable }
         let effectivePref = sourcePreference ?? Defaults.overlayTranslationSource
         // Overlap Bing token bootstrap with Vision OCR when cold or near expiry.
@@ -516,7 +552,9 @@ enum OverlayTranslationService {
                 let charW = max(curBox.width / CGFloat(max(curText.count, 1)), frag.boundingBox.width / CGFloat(max(frag.text.count, 1)))
                 let gap = frag.boundingBox.minX - curBox.maxX
                 let isCheckbox = curText == "口" && !(frag.text.first?.isCJKOrPunctuation == true)
-                let separatedByControlGap = pixelBuffer.map { pb in
+                let canJoin = !curTrimmedRight && !isCheckbox && gap <= charW * 2.2
+                    && gap >= -min(curBox.height, frag.boundingBox.height) * 0.5
+                let separatedByControlGap = canJoin && (pixelBuffer.map { pb in
                     let curBg = pb.sampleColors(forNormalized: curBox).background
                     let fragBg = pb.sampleColors(forNormalized: frag.boundingBox).background
                     // Never merge fragments sitting on different surface colors (e.g. gray card title next to blue/gray badge pill).
@@ -527,8 +565,8 @@ enum OverlayTranslationService {
                         yMaxNorm: max(curBox.maxY, frag.boundingBox.maxY),
                         background: curBg
                     )
-                } ?? false
-                if !curTrimmedRight && !isCheckbox && !separatedByControlGap && gap <= charW * 2.2 && gap >= -min(curBox.height, frag.boundingBox.height) * 0.5 {
+                } ?? false)
+                if canJoin && !separatedByControlGap {
                     let sep = (curText.last?.isCJKOrPunctuation == true || frag.text.first?.isCJKOrPunctuation == true) ? "" : " "
                     curText += sep + frag.text; curBox = curBox.union(frag.boundingBox); curTrimmedRight = frag.trimmedTrailingIcon
                 } else { flush(); curText = frag.text; curBox = frag.boundingBox; curTrimmedRight = frag.trimmedTrailingIcon }
@@ -854,6 +892,7 @@ enum OverlayTranslationService {
         sourcePreference: OverlayTranslationSource = .autoGoogleFirst,
         transport: @escaping HTTPTransport = defaultTransport
     ) async throws -> [String] {
+        try Task.checkCancellation()
         guard !texts.isEmpty else { return [] }
         let wantChinese = isChineseTarget(targetLanguage)
         // Preserve existing Chinese spans across ALL providers (Google, Bing, Youdao, MyMemory)
@@ -885,11 +924,13 @@ enum OverlayTranslationService {
                 for try await (i, res) in group { ordered[i] = res }
                 return ordered.flatMap { $0 }
             }
+            try Task.checkCancellation()
             var toCache: [(String, String)] = []
             toCache.reserveCapacity(missIndices.count)
             for (off, origIdx) in missIndices.enumerated() where off < translatedMisses.count {
-                flatOutput[origIdx] = translatedMisses[off]
-                toCache.append((missTexts[off], translatedMisses[off]))
+                let source = missTexts[off], translation = translatedMisses[off]
+                flatOutput[origIdx] = translation
+                toCache.append((source, translation))
             }
             runtimeState.storeTranslations(toCache, target: targetLanguage, preference: sourcePreference)
         }
@@ -937,7 +978,23 @@ enum OverlayTranslationService {
         let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !t.isEmpty, t.count <= 24, t.unicodeScalars.allSatisfy({ $0.isASCII }) else { return false }
         let words = t.split { $0.isWhitespace }
-        return words.count <= 2
+        guard words.count <= 2 else { return false }
+        return words.contains { word in
+            let letters = word.filter(\.isLetter)
+            return !letters.isEmpty && (word.contains(where: \.isNumber)
+                || (letters.contains(where: \.isLowercase) && letters.dropFirst().contains(where: \.isUppercase))
+                || word.contains("_"))
+        }
+    }
+
+    private static func isPreservedIdentifier(_ source: String, _ result: String) -> Bool {
+        isShortPureASCIIProperToken(source) && normalizedComparisonKey(source) == normalizedComparisonKey(result)
+    }
+
+    private static func isValidTranslation(_ source: String, _ result: String, wantChinese: Bool) -> Bool {
+        let key = normalizedComparisonKey(result)
+        return !key.isEmpty && key != normalizedComparisonKey(source)
+            && (!wantChinese || isValidChineseTranslation(source: source, translated: result))
     }
 
     private static func invokeProvider(
@@ -964,13 +1021,14 @@ enum OverlayTranslationService {
         primary: ProviderKind, hedge: ProviderKind, delayMs: UInt64,
         subChunk: [String], targetLanguage: String, wantChinese: Bool,
         transport: @escaping HTTPTransport
-    ) async throws -> (provider: ProviderKind, results: [String]) {
+    ) async throws -> (provider: ProviderKind, results: [String], hedgeResponded: Bool) {
         try await withThrowingTaskGroup(of: (ProviderKind, [String])?.self) { group in
             group.addTask {
                 do {
                     let r = try await invokeProvider(primary, subChunk: subChunk, targetLanguage: targetLanguage, transport: transport)
                     return (primary, r)
                 } catch {
+                    try Task.checkCancellation()
                     if error is CancellationError { throw error }
                     if primary == .googleClients5, error is URLError { runtimeState.markGoogleUnavailable() }
                     return nil
@@ -983,22 +1041,34 @@ enum OverlayTranslationService {
                     let r = try await invokeProvider(hedge, subChunk: subChunk, targetLanguage: targetLanguage, transport: transport)
                     return (hedge, r)
                 } catch {
+                    try Task.checkCancellation()
                     if error is CancellationError { throw error }
                     return nil
                 }
             }
-            var bestFallback: (ProviderKind, [String])?
+            var firstProvider: ProviderKind?
+            var hedgeResponded = false
+            var picked = Array<String?>(repeating: nil, count: subChunk.count)
+            var soft = picked
             for try await outcome in group {
                 guard let (prov, res) = outcome, res.count == subChunk.count else { continue }
-                let failedIndices = subChunk.indices.filter { wantChinese && !isValidChineseTranslation(source: subChunk[$0], translated: res[$0]) }
-                let onlyShortBrandsLeft = failedIndices.allSatisfy { isShortPureASCIIProperToken(subChunk[$0]) }
-                if failedIndices.isEmpty || (onlyShortBrandsLeft && (failedIndices.count < subChunk.count || subChunk.allSatisfy(isShortPureASCIIProperToken))) {
-                    group.cancelAll()
-                    return (prov, res)
+                if firstProvider == nil { firstProvider = prov }
+                if prov == hedge { hedgeResponded = true }
+                for i in subChunk.indices where picked[i] == nil {
+                    if isValidTranslation(subChunk[i], res[i], wantChinese: wantChinese) {
+                        picked[i] = res[i]
+                    } else if isPreservedIdentifier(subChunk[i], res[i]) || soft[i] == nil {
+                        soft[i] = res[i]
+                    }
                 }
-                if bestFallback == nil { bestFallback = (prov, res) }
+                if subChunk.indices.allSatisfy({ picked[$0] != nil || isPreservedIdentifier(subChunk[$0], soft[$0] ?? "") }) {
+                    group.cancelAll()
+                    return (prov, subChunk.indices.map { picked[$0] ?? soft[$0] ?? subChunk[$0] }, hedgeResponded)
+                }
             }
-            if let bestFallback { return bestFallback }
+            if let firstProvider {
+                return (firstProvider, subChunk.indices.map { picked[$0] ?? soft[$0] ?? subChunk[$0] }, hedgeResponded)
+            }
             throw OverlayTranslationError.allProvidersFailed("\(primary)/\(hedge) hedged call failed")
         }
     }
@@ -1018,6 +1088,7 @@ enum OverlayTranslationService {
 
         let order = providerOrder(for: sourcePreference, googleInCooldown: runtimeState.isGoogleInCooldown())
         for (provIndex, provider) in order.enumerated() {
+            try Task.checkCancellation()
             guard !unresolved.isEmpty else { break }
             if skipSecondGoogle && provider == .googleGtx { continue }
             if provider == hedgeTried { continue }
@@ -1046,10 +1117,8 @@ enum OverlayTranslationService {
                         transport: transport
                     )
                     res = hedged.results
-                    if hedged.provider == .youdaoMobile {
-                        hedgeTried = .youdaoMobile
-                        if provider == .googleClients5 { skipSecondGoogle = true }
-                    }
+                    if hedged.hedgeResponded { hedgeTried = .youdaoMobile }
+                    if hedged.provider == .youdaoMobile && provider == .googleClients5 { skipSecondGoogle = true }
                 } else {
                     res = try await invokeProvider(provider, subChunk: subChunk, targetLanguage: targetLanguage, transport: transport)
                 }
@@ -1058,7 +1127,7 @@ enum OverlayTranslationService {
                     var newlyResolved = Set<Int>()
                     for (off, origIdx) in candidateIndices.enumerated() {
                         let outText = res[off]
-                        if !wantChinese || isValidChineseTranslation(source: chunk[origIdx], translated: outText) {
+                        if isValidTranslation(chunk[origIdx], outText, wantChinese: wantChinese) {
                             resolved[origIdx] = outText
                             newlyResolved.insert(origIdx)
                         } else if !hasSoftFallback[origIdx] {
@@ -1074,15 +1143,16 @@ enum OverlayTranslationService {
                     // instead of wasting 3-5 seconds cascading through every backup provider!
                     if !unresolved.isEmpty,
                        (provider == .googleClients5 || provider == .bingCN || provider == .youdaoMobile),
-                       unresolved.allSatisfy({ hasSoftFallback[$0] && isShortPureASCIIProperToken(chunk[$0]) }) {
+                       unresolved.allSatisfy({ hasSoftFallback[$0] && isPreservedIdentifier(chunk[$0], softFallback[$0]) }) {
                         break
                     }
                 }
             } catch {
+                try Task.checkCancellation()
                 if error is CancellationError { throw error }
                 if provider == .googleClients5 || provider == .googleGtx {
                     googleFails += 1
-                    if provider == .googleClients5, error is URLError {
+                    if provider == .googleClients5, error is URLError || runtimeState.isGoogleInCooldown() {
                         // Fast-fail straight to domestic providers on Google network/timeout errors (keeps <2s SLA).
                         skipSecondGoogle = true
                         runtimeState.markGoogleUnavailable()

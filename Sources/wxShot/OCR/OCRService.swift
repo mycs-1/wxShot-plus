@@ -290,13 +290,13 @@ enum OCRService {
     /// Decides whether Stage-1 Rev 2 output should escalate to Stage-2 multilingual OCR:
     /// triggers on empty results, low-confidence hallucinations, OR high-confidence Rev 2 CJK gibberish
     /// (e.g. crisp 2x Retina Korean misread as spaced single-char Hanzi with glued ASCII letters like "A叫亼量").
-    static func shouldEscalateToRev3(_ lines: [RecognizedTextLine]) -> Bool {
+    static func shouldEscalateToRev3(_ lines: [RecognizedTextLine], gibberish: Bool? = nil) -> Bool {
         if lines.isEmpty { return true }
         let avgConf = lines.reduce(Float(0)) { $0 + $1.confidence } / Float(lines.count)
         let lowCount = lines.filter { $0.confidence <= 0.55 }.count
         let lowRatio = Float(lowCount) / Float(lines.count)
         if avgConf < 0.72 || lowRatio >= 0.45 { return true }
-        return isRev2GibberishHallucination(lines)
+        return gibberish ?? isRev2GibberishHallucination(lines)
     }
 
     /// Detects crisp-Retina Rev 2 hallucinations where Korean/non-Rev2 text is misread as high-confidence
@@ -361,15 +361,19 @@ enum OCRService {
     }
 
     /// Detects severe Stage-1 Rev 2 under-detection (e.g. Rev 2 hallucinates a single 2-char CJK token "州品"
-    /// with conf=1.0 on a 6-line Korean screenshot while missing >75% of high-contrast text rows). ~0.2ms zero-alloc.
+    /// or a few confident English rows above unrecognized Korean text).
     static func hasSignificantUncoveredInk(lines: [RecognizedTextLine], rgbaData: Data, width: Int, height: Int) -> Bool {
-        guard !lines.isEmpty, lines.count <= 2, width >= 32, height >= 32, rgbaData.count >= width * height * 4 else { return false }
-        let totalChars = lines.reduce(0) { $0 + $1.text.filter { !$0.isWhitespace }.count }
-        guard totalChars <= 6 else { return false }
+        guard !lines.isEmpty, width >= 32, height >= 32, rgbaData.count >= width * height * 4 else { return false }
+        let sparseResult = lines.count <= 2
+            && lines.reduce(0) { $0 + $1.text.lazy.filter { !$0.isWhitespace }.count } <= 6
+        guard sparseResult || lines.contains(where: { line in
+            line.text.utf8.lazy.filter { (65...90).contains($0) || (97...122).contains($0) }.prefix(3).count == 3
+        }) else { return false }
         let stepX = max(1, width / 120)
         return rgbaData.withUnsafeBytes { buf -> Bool in
             guard let ptr = buf.bindMemory(to: UInt8.self).baseAddress else { return false }
-            var totalActive = 0, coveredActive = 0
+            var totalActive = 0, coveredActive = 0, uncoveredRuns = 0
+            var previousWasUncovered = false
             for band in 0..<20 {
                 let y = min(height - 1, Int((Double(band) + 0.5) * Double(height) / 20.0))
                 let rowOff = y * width * 4
@@ -383,15 +387,20 @@ enum OCRService {
                     prevLum = lum
                     x += stepX
                 }
-                guard transitions >= 6 else { continue }
+                guard transitions >= 6 else { previousWasUncovered = false; continue }
                 totalActive += 1
                 let normY = 1.0 - (CGFloat(y) + 0.5) / CGFloat(height)
-                if lines.contains(where: { normY >= $0.boundingBox.minY - 0.025 && normY <= $0.boundingBox.maxY + 0.025 }) {
+                let covered = lines.contains { normY >= $0.boundingBox.minY - 0.025 && normY <= $0.boundingBox.maxY + 0.025 }
+                if covered {
                     coveredActive += 1
+                } else if !previousWasUncovered {
+                    uncoveredRuns += 1
                 }
+                previousWasUncovered = !covered
             }
             let uncovered = totalActive - coveredActive
-            return uncovered >= 4 && coveredActive * 3 < totalActive
+            if sparseResult { return uncovered >= 4 && coveredActive * 3 < totalActive }
+            return uncovered >= 4 && uncoveredRuns >= 2 && coveredActive >= 2 && uncovered >= coveredActive
         }
     }
 
@@ -497,6 +506,7 @@ enum OCRService {
     }
 
     private static func runRecognition(image: NSImage, mergeRows: Bool) async -> [RecognizedTextLine] {
+        guard !Task.isCancelled else { return [] }
         // Extract thread-safe CGImage on the caller's thread (MainActor) BEFORE dispatching to ocrQueue,
         // avoiding concurrent NSImage access with NSImageView rendering in TextRecognitionPanel.
         guard let cg = image.cgImagePreservingBacking() ?? image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
@@ -510,17 +520,17 @@ enum OCRService {
                     await withCheckedContinuation { cont in
                         ocrQueue.async {
                             defer { supervisor.endRealRequest() }
-                            var lines = supervisor.recognize(
+                            guard var lines = supervisor.recognize(
                                 executableURL: exe, width: raw.width, height: raw.height,
                                 rgbaData: raw.data, mergeRows: mergeRows, cancelToken: token
-                            ) ?? RecognitionWork().recognize(cgImage: cg, mergeRows: mergeRows)
+                            ), !token.isCancelled else { cont.resume(returning: []); return }
                             // Stage 2: Fast Rev 2 handles EN/ZH/JA/EU in ~90ms with zero ANE compile stalls;
                             // escalate to one-shot isolated Rev 3 CPU (exits immediately -> zero cross-res E5RT Code 13)
                             // only for Korean/Russian/Arabic/Thai/Vietnamese or Rev 2 gibberish/under-detection.
                             let gibberish = isRev2GibberishHallucination(lines)
                             let underDetected = !gibberish && hasSignificantUncoveredInk(lines: lines, rgbaData: raw.data, width: raw.width, height: raw.height)
                             let vietStripped = !gibberish && !underDetected && needsVietnameseDiacriticsPass(lines)
-                            let escalate = (shouldEscalateToRev3(lines) || underDetected)
+                            let escalate = (shouldEscalateToRev3(lines, gibberish: gibberish) || underDetected)
                                 && hasVisibleInkContrast(rgbaData: raw.data, width: raw.width, height: raw.height)
                             if (escalate || vietStripped) && !token.isCancelled {
                                 if let rev3 = supervisor.recognizeOneShotRev3(
@@ -534,7 +544,7 @@ enum OCRService {
                                     }
                                 }
                             }
-                            cont.resume(returning: lines)
+                            cont.resume(returning: token.isCancelled ? [] : lines)
                         }
                     }
                 } onCancel: { supervisor.cancel(token: token) }
@@ -554,10 +564,10 @@ enum OCRService {
     }
 
     /// Supervises a single short-lived `--ocr-worker` subprocess with automatic self-healing:
-    /// - Reuses a warm worker within idleTTL (40s) and maxAge (120s) for ~100ms latency.
+    /// - Reuses a warm worker within its idle and lifetime limits.
     /// - If a reused worker returns an error, breaks its pipe, OR returns empty results
     ///   (covering macOS 27 E5RT Code 13 both when Vision throws and when Vision silently returns []),
-    ///   kills the poisoned worker and retries once on a freshly spawned process.
+    ///   replaces the failed worker within a bounded retry budget.
     final class WorkerSupervisor: @unchecked Sendable {
         enum RoundTripOutcome {
             case ok([RecognizedTextLine])
@@ -565,8 +575,10 @@ enum OCRService {
         }
 
         final class CancelToken: @unchecked Sendable {
+            let generation: Int
             private let lock = NSLock()
             private var _cancelled = false
+            init(generation: Int) { self.generation = generation }
             var isCancelled: Bool { lock.withLock { _cancelled } }
             func markCancelled() { lock.withLock { _cancelled = true } }
         }
@@ -596,40 +608,85 @@ enum OCRService {
 
         private let lock = NSLock()
         private var worker: LiveWorker?
+        private var activeRequest: (token: CancelToken, worker: LiveWorker)?
         private var warmProcess: Process?
+        private var warmupDeferred = false
         private var pendingRealRequests = 0
+        private var generation = 0
         private let idleTTL: TimeInterval = 18
         private let maxAge: TimeInterval = 90
 
         init() { _ = Darwin.signal(SIGPIPE, SIG_IGN) }
 
         func beginRealRequest() -> CancelToken {
-            lock.withLock { pendingRealRequests += 1 }
-            return CancelToken()
+            let (token, interrupted) = lock.withLock {
+                pendingRealRequests += 1
+                let process = warmProcess
+                if process != nil { warmupDeferred = true; warmProcess = nil }
+                return (CancelToken(generation: generation), process)
+            }
+            if let interrupted, interrupted.isRunning { interrupted.terminate() }
+            return token
         }
 
         func endRealRequest() {
-            lock.withLock { pendingRealRequests = max(0, pendingRealRequests - 1) }
+            let resumeWarmup = lock.withLock {
+                pendingRealRequests -= 1
+                guard pendingRealRequests == 0, warmupDeferred else { return false }
+                warmupDeferred = false
+                return true
+            }
+            if resumeWarmup {
+                ocrQueue.asyncAfter(deadline: .now() + 2) { OCRService.warmRev3CacheInBackgroundIfNeeded() }
+            }
         }
 
         func cancel(token: CancelToken) {
-            token.markCancelled()
-            // Terminate any active worker so a stuck readExact unblocks ocrQueue immediately.
-            killCurrentWorker()
+            let active = lock.withLock { () -> LiveWorker? in
+                token.markCancelled()
+                guard let request = activeRequest, request.token === token else { return nil }
+                activeRequest = nil
+                if worker === request.worker { worker = nil }
+                return request.worker
+            }
+            if let active { terminate(active) }
+        }
+
+        private func beginUsing(_ active: LiveWorker, token: CancelToken) -> Bool {
+            lock.withLock {
+                guard token.generation == generation, !token.isCancelled else { return false }
+                activeRequest = (token, active)
+                return true
+            }
+        }
+
+        func isExecuting(_ token: CancelToken) -> Bool {
+            lock.withLock { activeRequest?.token === token }
+        }
+
+        private func finishUsing(_ token: CancelToken) -> Bool {
+            lock.withLock {
+                guard activeRequest?.token === token else { return false }
+                activeRequest = nil
+                return true
+            }
         }
 
         func shutdown() {
-            killCurrentWorker()
-            let wp: Process? = lock.withLock { let p = warmProcess; warmProcess = nil; return p }
-            if let wp, wp.isRunning { wp.terminate() }
+            let (idleWorker, activeWorker, warmup) = lock.withLock {
+                generation += 1
+                warmupDeferred = false
+                let result = (worker, activeRequest?.worker, warmProcess)
+                activeRequest?.token.markCancelled()
+                worker = nil; activeRequest = nil; warmProcess = nil
+                return result
+            }
+            if let idleWorker { terminate(idleWorker) }
+            if let activeWorker, activeWorker !== idleWorker { terminate(activeWorker) }
+            if let warmup, warmup.isRunning { warmup.terminate() }
         }
 
         func startOneTimeWarmupIfNeeded(executableURL: URL) {
-            let shouldStart: Bool = lock.withLock {
-                if let wp = warmProcess, wp.isRunning { return false }
-                return true
-            }
-            guard shouldStart else { return }
             let proc = Process()
             proc.executableURL = executableURL
             proc.arguments = [OCRService.warmCacheArg]
@@ -641,29 +698,49 @@ enum OCRService {
                 guard let self, let proc else { return }
                 self.lock.withLock { if self.warmProcess === proc { self.warmProcess = nil } }
             }
-            if (try? proc.run()) != nil {
-                lock.withLock { warmProcess = proc }
+            let started = lock.withLock {
+                guard warmProcess == nil else { return false }
+                guard pendingRealRequests == 0 else { warmupDeferred = true; return false }
+                guard (try? proc.run()) != nil else { return false }
+                warmProcess = proc
+                return true
+            }
+            if started {
+                DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 15) { [weak self, weak proc] in
+                    guard let self, let proc else { return }
+                    let timedOut = self.lock.withLock {
+                        guard self.warmProcess === proc else { return false }
+                        self.warmProcess = nil
+                        return true
+                    }
+                    if timedOut, proc.isRunning { proc.terminate() }
+                }
             }
         }
 
         func prewarmIfIdle(executableURL: URL) {
             let now = CFAbsoluteTimeGetCurrent()
-            let skip: Bool = lock.withLock {
-                if pendingRealRequests > 0 { return true }
+            let version: Int? = lock.withLock {
+                if pendingRealRequests > 0 { return nil }
                 if let w = worker, w.process.isRunning,
                    now - w.lastUsedAt < idleTTL - 5, now - w.spawnedAt < maxAge - 30 {
-                    return true
+                    return nil
                 }
-                return false
+                return generation
             }
-            guard !skip else { return }
+            guard let version else { return }
             killCurrentWorker()
             guard let fresh = spawnWorker(executableURL: executableURL) else { return }
             let ok = sendPrewarm(to: fresh)
             if ok {
                 fresh.lastUsedAt = CFAbsoluteTimeGetCurrent()
                 fresh.hasRunVision = true
-                lock.withLock { worker = fresh }
+                let keep = lock.withLock {
+                    guard generation == version else { return false }
+                    worker = fresh
+                    return true
+                }
+                if !keep { terminate(fresh) }
             } else {
                 terminate(fresh)
             }
@@ -705,9 +782,12 @@ enum OCRService {
             Self.executeWithSelfHealing { forceFresh in
                 guard !cancelToken.isCancelled else { return (false, .ok([])) }
                 if forceFresh { killCurrentWorker() }
-                let (active, wasReused) = acquireWorker(executableURL: executableURL)
+                let (active, wasReused) = acquireWorker(executableURL: executableURL, generation: cancelToken.generation)
                 guard let active else { return (wasReused, .workerFailed) }
-                let outcome = sendRecognize(to: active, width: width, height: height, rgbaData: rgbaData, mergeRows: mergeRows)
+                guard beginUsing(active, token: cancelToken) else { return (false, .ok([])) }
+                let outcome = sendRecognize(to: active, width: width, height: height, rgbaData: rgbaData,
+                                            flags: mergeRows ? 1 : 0, deadline: .now() + 3)
+                guard finishUsing(cancelToken) else { return (false, .ok([])) }
                 switch outcome {
                 case .ok(let lines):
                     active.lastUsedAt = CFAbsoluteTimeGetCurrent()
@@ -730,28 +810,22 @@ enum OCRService {
             executableURL: URL, width: Int, height: Int, rgbaData: Data,
             mergeRows: Bool, cancelToken: CancelToken
         ) -> [RecognizedTextLine]? {
-            for attempt in 0..<2 {
+            for _ in 0..<2 {
                 guard !cancelToken.isCancelled, let w = spawnWorker(executableURL: executableURL) else { return nil }
-                let flags: UInt32 = (mergeRows ? 1 : 0) | 4
-                let inFD = w.stdinPipe.fileHandleForWriting.fileDescriptor
-                let outFD = w.stdoutPipe.fileHandleForReading.fileDescriptor
-                let wroteHdr = OCRWorkerWire.writeRequestHeader(fd: inFD, width: UInt32(width), height: UInt32(height), flags: flags)
-                let wrotePixels = wroteHdr && rgbaData.withUnsafeBytes { buf -> Bool in
-                    guard let base = buf.baseAddress else { return false }
-                    return OCRWorkerWire.writeAll(fd: inFD, bytes: base, count: rgbaData.count)
-                }
-                let resp = wrotePixels ? OCRWorkerWire.readResponse(fd: outFD) : nil
+                guard beginUsing(w, token: cancelToken) else { terminate(w); return nil }
+                let outcome = sendRecognize(to: w, width: width, height: height, rgbaData: rgbaData,
+                                            flags: (mergeRows ? 1 : 0) | 4, deadline: .now() + 5)
+                guard finishUsing(cancelToken) else { return nil }
                 terminate(w)
-                if let resp, resp.status == 0 { return resp.lines }
-                if attempt == 1 { return nil }
+                if case .ok(let lines) = outcome { return lines }
             }
             return nil
         }
 
-        private func acquireWorker(executableURL: URL) -> (LiveWorker?, Bool) {
+        private func acquireWorker(executableURL: URL, generation version: Int) -> (LiveWorker?, Bool) {
             let now = CFAbsoluteTimeGetCurrent()
             let existing: LiveWorker? = lock.withLock {
-                guard let w = worker else { return nil }
+                guard generation == version, let w = worker else { return nil }
                 if w.process.isRunning && (now - w.lastUsedAt) < idleTTL && (now - w.spawnedAt) < maxAge {
                     return w
                 }
@@ -760,8 +834,14 @@ enum OCRService {
                 return nil
             }
             if let existing { return (existing, existing.hasRunVision) }
-            guard let fresh = spawnWorker(executableURL: executableURL) else { return (nil, false) }
-            lock.withLock { worker = fresh }
+            guard lock.withLock({ generation == version }),
+                  let fresh = spawnWorker(executableURL: executableURL) else { return (nil, false) }
+            let keep = lock.withLock {
+                guard generation == version else { return false }
+                worker = fresh
+                return true
+            }
+            if !keep { terminate(fresh); return (nil, false) }
             return (fresh, false)
         }
 
@@ -782,8 +862,13 @@ enum OCRService {
                 // Close child-side pipe ends in parent immediately so child death yields immediate EOF.
                 try? inPipe.fileHandleForReading.close()
                 try? outPipe.fileHandleForWriting.close()
-                let now = CFAbsoluteTimeGetCurrent()
-                return LiveWorker(process: proc, stdinPipe: inPipe, stdoutPipe: outPipe, spawnedAt: now)
+                let w = LiveWorker(process: proc, stdinPipe: inPipe, stdoutPipe: outPipe, spawnedAt: CFAbsoluteTimeGetCurrent())
+                guard fcntl(inPipe.fileHandleForWriting.fileDescriptor, F_SETFL, O_NONBLOCK) != -1,
+                      fcntl(outPipe.fileHandleForReading.fileDescriptor, F_SETFL, O_NONBLOCK) != -1 else {
+                    terminate(w)
+                    return nil
+                }
+                return w
             } catch {
                 return nil
             }
@@ -792,24 +877,25 @@ enum OCRService {
         private func sendPrewarm(to w: LiveWorker) -> Bool {
             let inFD = w.stdinPipe.fileHandleForWriting.fileDescriptor
             let outFD = w.stdoutPipe.fileHandleForReading.fileDescriptor
-            guard OCRWorkerWire.writeRequestHeader(fd: inFD, width: 0, height: 0, flags: 2),
-                  let resp = OCRWorkerWire.readResponse(fd: outFD) else { return false }
+            let deadline = DispatchTime.now() + 2
+            guard OCRWorkerWire.writeRequestHeader(fd: inFD, width: 0, height: 0, flags: 2, deadline: deadline),
+                  let resp = OCRWorkerWire.readResponse(fd: outFD, deadline: deadline) else { return false }
             return resp.status == 0
         }
 
         private func sendRecognize(
-            to w: LiveWorker, width: Int, height: Int, rgbaData: Data, mergeRows: Bool
+            to w: LiveWorker, width: Int, height: Int, rgbaData: Data, flags: UInt32, deadline: DispatchTime
         ) -> RoundTripOutcome {
             let inFD = w.stdinPipe.fileHandleForWriting.fileDescriptor
             let outFD = w.stdoutPipe.fileHandleForReading.fileDescriptor
-            guard OCRWorkerWire.writeRequestHeader(fd: inFD, width: UInt32(width), height: UInt32(height), flags: mergeRows ? 1 : 0) else {
+            guard OCRWorkerWire.writeRequestHeader(fd: inFD, width: UInt32(width), height: UInt32(height), flags: flags, deadline: deadline) else {
                 return .workerFailed
             }
             let wrotePixels = rgbaData.withUnsafeBytes { buf -> Bool in
                 guard let base = buf.baseAddress else { return false }
-                return OCRWorkerWire.writeAll(fd: inFD, bytes: base, count: rgbaData.count)
+                return OCRWorkerWire.writeAll(fd: inFD, bytes: base, count: rgbaData.count, deadline: deadline)
             }
-            guard wrotePixels, let resp = OCRWorkerWire.readResponse(fd: outFD), resp.status == 0 else {
+            guard wrotePixels, let resp = OCRWorkerWire.readResponse(fd: outFD, deadline: deadline), resp.status == 0 else {
                 return .workerFailed
             }
             return .ok(resp.lines)
@@ -831,9 +917,8 @@ enum OCRService {
         private func terminate(_ w: LiveWorker) { Self.terminateStatic(w) }
 
         private static func terminateStatic(_ w: LiveWorker) {
-            try? w.stdinPipe.fileHandleForWriting.close()
+            // The I/O owner keeps the pipe descriptors alive until its round trip ends.
             if w.process.isRunning { w.process.terminate() }
-            DispatchQueue.global(qos: .utility).async { w.process.waitUntilExit() }
         }
     }
 
@@ -903,8 +988,11 @@ enum OCRService {
             let lineH = max(frag.boundingBox.height, 0.005)
             // 1. Split token stream on wide column gaps OR icon-separator tokens (e.g. "v•" between controls).
             var groups: [[(token: RecognizedTextToken, trimmedRight: Bool)]] = []
-            for rawTok in frag.tokens {
-                guard let cleaned = cleanGluedToken(rawTok) else {
+            for (index, rawTok) in frag.tokens.enumerated() {
+                let nextIndex = index + 1
+                let isVerticalIcon = rawTok.text == "I"
+                    && (nextIndex == frag.tokens.count || frag.tokens[nextIndex].text.first?.isLowercase != true)
+                guard !isVerticalIcon, let cleaned = cleanGluedToken(rawTok) else {
                     // Explicit icon separator splits left/right UI controls into independent text boxes.
                     if let last = groups.last, !last.isEmpty { groups.append([]) }
                     continue
@@ -1036,7 +1124,7 @@ enum OCRService {
 
     private static func isIconHallucinationToken(_ raw: String) -> Bool {
         let t = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.isEmpty || t == "I" { return true }
+        if t.isEmpty { return true }
         return t.allSatisfy(isUniversalIconSymbol)
     }
 
@@ -1137,45 +1225,55 @@ enum OCRWorkerWire {
     }
 
     static func waitReadable(fd: Int32, timeoutMs: Int32) -> Bool {
-        let deadline = CFAbsoluteTimeGetCurrent() + Double(timeoutMs) / 1000.0
+        waitReadable(fd: fd, deadline: .now() + .milliseconds(Int(timeoutMs)))
+    }
+
+    static func waitReadable(fd: Int32, deadline: DispatchTime) -> Bool {
+        wait(fd: fd, events: Int16(POLLIN), deadline: deadline)
+    }
+
+    private static func wait(fd: Int32, events: Int16, deadline: DispatchTime) -> Bool {
         while true {
-            let remMs = Int32(max(0, ceil((deadline - CFAbsoluteTimeGetCurrent()) * 1000.0)))
-            var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-            let rc = Darwin.poll(&pfd, 1, remMs)
-            if rc > 0 { return (pfd.revents & Int16(POLLIN)) != 0 }
-            if rc == 0 { return false }
-            if errno == EINTR { continue }
-            return false
+            let now = DispatchTime.now().uptimeNanoseconds
+            guard now < deadline.uptimeNanoseconds else { return false }
+            let remaining = deadline.uptimeNanoseconds - now
+            let ms = Int32(clamping: remaining / 1_000_000 + 1)
+            var pfd = pollfd(fd: fd, events: events, revents: 0)
+            let rc = Darwin.poll(&pfd, 1, ms)
+            if rc > 0 { return (pfd.revents & events) != 0 }
+            if rc == 0 || errno != EINTR { return false }
         }
     }
 
-    static func writeAll(fd: Int32, bytes: UnsafeRawPointer, count: Int) -> Bool {
+    static func writeAll(fd: Int32, bytes: UnsafeRawPointer, count: Int, deadline: DispatchTime? = nil) -> Bool {
         var offset = 0
         while offset < count {
+            if let deadline, !wait(fd: fd, events: Int16(POLLOUT), deadline: deadline) { return false }
             let n = Darwin.write(fd, bytes.advanced(by: offset), count - offset)
             if n > 0 { offset += n; continue }
-            if n < 0 && errno == EINTR { continue }
+            if n < 0 && (errno == EINTR || (deadline != nil && errno == EAGAIN)) { continue }
             return false
         }
         return true
     }
 
-    static func readExact(fd: Int32, buffer: UnsafeMutableRawPointer, count: Int) -> Bool {
+    static func readExact(fd: Int32, buffer: UnsafeMutableRawPointer, count: Int, deadline: DispatchTime? = nil) -> Bool {
         var offset = 0
         while offset < count {
+            if let deadline, !waitReadable(fd: fd, deadline: deadline) { return false }
             let n = Darwin.read(fd, buffer.advanced(by: offset), count - offset)
             if n > 0 { offset += n; continue }
-            if n < 0 && errno == EINTR { continue }
+            if n < 0 && (errno == EINTR || (deadline != nil && errno == EAGAIN)) { continue }
             return false
         }
         return true
     }
 
-    static func writeRequestHeader(fd: Int32, width: UInt32, height: UInt32, flags: UInt32) -> Bool {
+    static func writeRequestHeader(fd: Int32, width: UInt32, height: UInt32, flags: UInt32, deadline: DispatchTime? = nil) -> Bool {
         let hdr = [requestMagic.littleEndian, width.littleEndian, height.littleEndian, flags.littleEndian]
         return hdr.withUnsafeBytes { buf in
             guard let base = buf.baseAddress else { return false }
-            return writeAll(fd: fd, bytes: base, count: 16)
+            return writeAll(fd: fd, bytes: base, count: 16, deadline: deadline)
         }
     }
 
@@ -1206,11 +1304,11 @@ enum OCRWorkerWire {
         }
     }
 
-    static func readResponse(fd: Int32) -> (status: UInt32, lines: [RecognizedTextLine])? {
+    static func readResponse(fd: Int32, deadline: DispatchTime? = nil) -> (status: UInt32, lines: [RecognizedTextLine])? {
         var hdr = [UInt32](repeating: 0, count: 3)
         let ok = hdr.withUnsafeMutableBytes { buf -> Bool in
             guard let base = buf.baseAddress else { return false }
-            return readExact(fd: fd, buffer: base, count: 12)
+            return readExact(fd: fd, buffer: base, count: 12, deadline: deadline)
         }
         guard ok, UInt32(littleEndian: hdr[0]) == responseMagic else { return nil }
         let status = UInt32(littleEndian: hdr[1])
@@ -1220,7 +1318,7 @@ enum OCRWorkerWire {
         if len > 0 {
             let readOK = payload.withUnsafeMutableBytes { buf -> Bool in
                 guard let base = buf.baseAddress else { return false }
-                return readExact(fd: fd, buffer: base, count: len)
+                return readExact(fd: fd, buffer: base, count: len, deadline: deadline)
             }
             guard readOK else { return nil }
         }

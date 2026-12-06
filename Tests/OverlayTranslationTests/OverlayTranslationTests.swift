@@ -194,7 +194,22 @@ private func makeSyntheticUIScreenshot() -> NSImage {
 
 @main
 struct OverlayTestRunner {
+    private static func runWorkerFixture() {
+        while let header = OCRWorkerWire.readRequestHeader(fd: STDIN_FILENO) {
+            guard header.width == 1, header.height == 1 else { return }
+            var pixel: UInt32 = 0
+            guard withUnsafeMutableBytes(of: &pixel, {
+                OCRWorkerWire.readExact(fd: STDIN_FILENO, buffer: $0.baseAddress!, count: $0.count)
+            }) else { return }
+            let oneShot = (header.flags & 4) != 0
+            Thread.sleep(forTimeInterval: oneShot ? 3 : 0.25)
+            let line = RecognizedTextLine(text: String(ProcessInfo.processInfo.processIdentifier), boundingBox: .zero)
+            guard OCRWorkerWire.writeResponse(fd: STDOUT_FILENO, status: 0, lines: [line]), !oneShot else { return }
+        }
+    }
+
     static func main() async {
+        if CommandLine.arguments.contains(OCRService.workerArg) { runWorkerFixture(); return }
         // Point OCRService at the compiled wxShot binary so all OCR tests exercise the real `--ocr-worker` path.
         let testExe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath()
         let siblingWxShot = testExe.deletingLastPathComponent().appendingPathComponent("wxShot")
@@ -2455,6 +2470,148 @@ struct OverlayTestRunner {
             expect(hedgedOut == ["订单摘要和运输详情"] && elapsedMs < 1300,
                    "Bug #37: 600ms Youdao hedge must beat 3s stalled Google in <1300ms (got \(elapsedMs)ms, out=\(hedgedOut))")
             OverlayTranslationService.resetRuntimeCaches()
+        }
+
+        await runTest("Property [Bug #38]: OCR cancellation isolation, multilingual ink, provider hedge, phrase cache & safe paint") {
+            let supervisor = OCRService.WorkerSupervisor()
+            defer { supervisor.shutdown(); OverlayTranslationService.resetRuntimeCaches() }
+            let pixel = Data(repeating: 255, count: 4)
+            func recognize(_ token: OCRService.WorkerSupervisor.CancelToken) -> Task<[RecognizedTextLine]?, Never> {
+                Task.detached {
+                    defer { supervisor.endRealRequest() }
+                    return supervisor.recognize(executableURL: testExe, width: 1, height: 1,
+                                                rgbaData: pixel, mergeRows: false, cancelToken: token)
+                }
+            }
+            func waitUntilExecuting(_ token: OCRService.WorkerSupervisor.CancelToken) async -> Bool {
+                for _ in 0..<100 {
+                    if supervisor.isExecuting(token) { return true }
+                    try? await Task.sleep(nanoseconds: 2_000_000)
+                }
+                return false
+            }
+            let prime = await recognize(supervisor.beginRealRequest()).value
+            let active = supervisor.beginRealRequest()
+            let running = recognize(active)
+            let activeStarted = await waitUntilExecuting(active)
+            expect(activeStarted, "Rev 2 must own its active worker")
+            let queued = supervisor.beginRealRequest()
+            supervisor.cancel(token: queued)
+            supervisor.endRealRequest()
+            let unchangedWorker = await running.value
+            expect(prime?.count == 1 && unchangedWorker == prime, "Cancelling a queued token must leave the active Rev 2 worker alone")
+
+            let oneShot = supervisor.beginRealRequest()
+            let runningRev3 = Task.detached {
+                defer { supervisor.endRealRequest() }
+                return supervisor.recognizeOneShotRev3(executableURL: testExe, width: 1, height: 1,
+                                                      rgbaData: pixel, mergeRows: false, cancelToken: oneShot)
+            }
+            let rev3Started = await waitUntilExecuting(oneShot)
+            expect(rev3Started, "Rev 3 must own its active worker")
+            let cancelAt = DispatchTime.now()
+            supervisor.cancel(token: oneShot)
+            let cancelled = await runningRev3.value
+            expect(cancelled == nil && DispatchTime.now() < cancelAt + 1, "Rev 3 cancellation must unblock its pipe immediately")
+            let reused = await recognize(supervisor.beginRealRequest()).value
+            expect(reused == prime, "Cancelling Rev 3 must preserve the idle Rev 2 worker")
+            supervisor.shutdown()
+            let afterReset = await recognize(supervisor.beginRealRequest()).value
+            expect(afterReset?.count == 1 && afterReset != prime, "OCR must restart with a fresh worker after shutdown")
+
+            let pipe = Pipe()
+            defer { try? pipe.fileHandleForReading.close(); try? pipe.fileHandleForWriting.close() }
+            try pipe.fileHandleForWriting.write(contentsOf: Data([0]))
+            let readAt = DispatchTime.now()
+            let partial = OCRWorkerWire.readResponse(fd: pipe.fileHandleForReading.fileDescriptor, deadline: readAt + .milliseconds(40))
+            expect(partial == nil && DispatchTime.now() < readAt + 1, "A partial OCR response must respect the same read deadline")
+
+            let originalBox = CGRect(x: 0.1, y: 0.5, width: 0.18, height: 0.06)
+            let english = RecognizedTextLine(text: "I agree", boundingBox: originalBox, tokens: [
+                RecognizedTextToken(text: "I", boundingBox: CGRect(x: 0.10, y: 0.5, width: 0.012, height: 0.06)),
+                RecognizedTextToken(text: "agree", boundingBox: CGRect(x: 0.13, y: 0.5, width: 0.15, height: 0.06)),
+            ])
+            expect(OCRService.splitAndCleanOverlayFragments([english]).first?.text == "I agree", "Keep the initial English pronoun")
+
+            let width = 120, height = 200, bands = [1, 3, 5, 9, 11, 13, 15]
+            var ink = Data(repeating: 255, count: width * height * 4)
+            let mixedLines = bands.map { band -> RecognizedTextLine in
+                let y = band * 10 + 5
+                for x in stride(from: 12, to: 100, by: 4) {
+                    let off = (y * width + x) * 4
+                    ink[off] = 0; ink[off + 1] = 0; ink[off + 2] = 0
+                }
+                let box = CGRect(x: 0.1, y: 1 - CGFloat(y + 2) / CGFloat(height), width: 0.74, height: 0.015)
+                return RecognizedTextLine(text: band < 9 ? "English heading" : "한글 문장", boundingBox: box)
+            }
+            expect(OCRService.hasSignificantUncoveredInk(lines: Array(mixedLines.prefix(3)), rgbaData: ink, width: width, height: height),
+                   "A few confident English lines must not hide substantial unrecognized Korean rows")
+            expect(!OCRService.hasSignificantUncoveredInk(lines: mixedLines, rgbaData: ink, width: width, height: height),
+                   "Fully recognized mixed-script rows must not escalate")
+
+            for count in [1, 2] {
+                let safeX: CGFloat = 0.5
+                let base = NSImage(cgImage: makeQuadrantCGImage(), size: NSSize(width: 200, height: 200))
+                let item = TranslatedOverlayItem(
+                    originalText: "Source", translatedText: "这段译文刻意比可用空间更长", boundingBox: CGRect(x: 0.25, y: 0.45, width: 0.25, height: 0.1),
+                    lineCount: count, averageLineHeight: 0.06, safeMaxX: safeX, safeMinY: 0.35,
+                    backgroundColor: OverlayRGBA(r: 1, g: 1, b: 1), foregroundColor: OverlayRGBA(r: 0, g: 0, b: 0)
+                )
+                if let rendered = OverlayTranslationRenderer.renderOntoImage(base, items: [item]),
+                   let after = OverlayPixelBuffer(nsImage: rendered), let before = OverlayPixelBuffer(nsImage: base) {
+                    expect(after.pixel(x: 99, yTop: 97).colorDistance(to: before.pixel(x: 99, yTop: 97)) > 0.2,
+                           "The translated patch must actually be painted")
+                    for x in 100...104 {
+                        for y in 91...107 {
+                            expect(after.pixel(x: x, yTop: y).colorDistance(to: before.pixel(x: x, yTop: y)) < 0.04,
+                                   "Paint must stop at safeMaxX for \(count)-line blocks")
+                        }
+                    }
+                } else { expect(false, "Synthetic render must succeed") }
+            }
+
+            OverlayTranslationService.resetRuntimeCaches()
+            let bingAt = DispatchTime.now()
+            let fromHedge = try await OverlayTranslationService.translateBatch(
+                ["Please confirm your changes"], targetLanguage: "zh-CN", sourcePreference: .bingFirst
+            ) { req in
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                if req.url?.path == "/translator" {
+                    try await Task.sleep(nanoseconds: 2_500_000_000)
+                    throw URLError(.timedOut)
+                }
+                return (Data("<ul id=\"translateResult\"><li>请确认更改</li></ul>".utf8), resp)
+            }
+            expect(fromHedge == ["请确认更改"] && DispatchTime.now() < bingAt + .milliseconds(1700),
+                   "Youdao must return without waiting for a slow shared Bing token")
+            OverlayTranslationService.resetRuntimeCaches()
+
+            let requests = ["DemoBrand", "T3 Code", "API2", "Save", "Sign in"]
+            let firstTransport: OverlayTranslationService.HTTPTransport = { req in
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                if req.url?.host == "clients5.google.com" {
+                    return (try JSONSerialization.data(withJSONObject: ["DemoBrand", "T3 Code", "API2", "保存", "Sign in"]), resp)
+                }
+                let body = String(decoding: req.httpBody ?? Data(), as: UTF8.self).removingPercentEncoding ?? ""
+                let value = body.split(separator: "&").first { $0.hasPrefix("inputtext=") }?.dropFirst("inputtext=".count) ?? ""
+                let list = value.split(separator: "\n").map { item in
+                    "<li>\(item == "Sign in" ? "登录" : item)</li>"
+                }.joined()
+                return (Data("<ul id=\"translateResult\">\(list)</ul>".utf8), resp)
+            }
+            let merged = try await OverlayTranslationService.translateBatch(requests, targetLanguage: "zh-CN", transport: firstTransport)
+            expect(merged == ["DemoBrand", "T3 Code", "API2", "保存", "登录"],
+                   "Keep each provider's valid items while letting ordinary button words fall back")
+            let refreshed = try await OverlayTranslationService.translateBatch(requests, targetLanguage: "zh-CN") { req in
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                let body = String(decoding: req.httpBody ?? Data(), as: UTF8.self).removingPercentEncoding ?? ""
+                guard req.url?.host == "clients5.google.com", body == "q=DemoBrand&q=T3 Code&q=API2" else {
+                    throw URLError(.badServerResponse)
+                }
+                return (try JSONSerialization.data(withJSONObject: ["新标识一", "新标识二", "新标识三"]), resp)
+            }
+            expect(refreshed == ["新标识一", "新标识二", "新标识三", "保存", "登录"],
+                   "Only validated translations should be served from cache")
         }
 
         if ProcessInfo.processInfo.environment["RUN_LIVE_E2E"] == "1" {

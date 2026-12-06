@@ -83,8 +83,8 @@ A lightweight (~1.1 MB), pure-AppKit macOS screenshot & in-place image translati
 
 ## 隐私与安全 / Privacy
 
-- 无遥测、无自动更新联网、无持久化缓存文件。
-- 文字识别（OCR）全部在本机离线通过 Apple Vision 完成；仅在主动点击“截图翻译”时将识别出的待译外语文本发送至你所选的翻译源（有道 / 必应 / 谷歌），不上传截图图片本身。
+- 无遥测和自动更新联网。应用不会把截图、识别文本或译文写入持久化缓存。
+- 文字识别（OCR）在本机通过 Apple Vision 离线完成。点击“截图翻译”后，待译文字会发送给首选服务，竞速和故障兜底也可能将同一段文字发送给有道、必应、谷歌或 MyMemory。截图图片本身不会上传。
 
 ## 协议 / License
 

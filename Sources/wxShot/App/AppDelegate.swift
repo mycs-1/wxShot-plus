@@ -4,9 +4,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
     private var overlayController: OverlayWindowController?
     private var pendingReopenSettingsWorkItem: DispatchWorkItem?
+    private var fullScreenCaptureID: UUID?
+    private var fullScreenCancellation: ScreenSnapshotCancellation?
+    private var fullScreenDeadline: DispatchWorkItem?
+    private var captureInProgress: Bool { overlayController != nil || fullScreenCaptureID != nil }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
-    func applicationWillTerminate(_ notification: Notification) { OCRService.shutdownWorker() }
+    func applicationWillTerminate(_ notification: Notification) {
+        cancelFullScreenCapture()
+        OCRService.shutdownWorker()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         if let bid = Bundle.main.bundleIdentifier,
@@ -34,6 +41,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
+        cancelFullScreenCapture()
         overlayController?.screenParametersDidChange()
         ScreenSnapshotProvider.shared.invalidateCache()
         OverlayPanelPool.shared.evictAll()
@@ -42,7 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         pendingReopenSettingsWorkItem?.cancel()
         let w = DispatchWorkItem { [weak self] in
-            if let self, self.overlayController == nil, !OnboardingWindowController.shared.isVisible {
+            if let self, !self.captureInProgress, !OnboardingWindowController.shared.isVisible {
                 SettingsWindowController.shared.showAsSettings()
             }
         }
@@ -61,33 +69,61 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func handleTrigger() {
-        guard overlayController == nil else { return }
+        guard !captureInProgress else { return }
         guard AppPermissions.screenRecordingGranted else { OnboardingWindowController.shared.show(); return }
         startCapture()
     }
 
     func handleQuickPinTrigger() {
-        guard overlayController == nil, AppPermissions.screenRecordingGranted else { return }
+        guard !captureInProgress, AppPermissions.screenRecordingGranted else { return }
         startCapture(postCaptureAction: .quickPin)
     }
 
     func handleFullScreenScreenshotTrigger() {
-        guard overlayController == nil else { return }
+        guard !captureInProgress else { return }
         guard AppPermissions.screenRecordingGranted else { OnboardingWindowController.shared.show(); return }
-        let restorer = SourceAppFocusRestorer.captureFrontmostApplication()
         let screen = NSScreen.screens.first { $0.frame.contains(NSEvent.mouseLocation) } ?? NSScreen.main ?? NSScreen.screens.first
-        guard let screen, let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
-              let image = ScreenCapturer.capture(rect: CGDisplayBounds(id), screen: screen),
-              let controller = ImageEditLauncher.launch(generatedImage: image, source: .fullScreen,
-                                                        onRequestFocusReturn: { restorer.restore() },
-                                                        onComplete: { [weak self] in self?.handleEditCompletion($0) })
-        else { ToastWindow.show(message: L10n.fullScreenScreenshotFailed); return }
-        overlayController = controller; applyHotkeyState()
+        guard let screen, let id = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID else {
+            ToastWindow.show(message: L10n.fullScreenScreenshotFailed); return
+        }
+        let captureID = UUID()
+        let restorer = SourceAppFocusRestorer.captureFrontmostApplication()
+        let target = ScreenSnapshotTarget(displayID: id, bounds: CGDisplayBounds(id), scale: screen.backingScaleFactor)
+        fullScreenCaptureID = captureID
+        let deadline = DispatchWorkItem { [weak self] in
+            guard let self, self.fullScreenCaptureID == captureID else { return }
+            self.cancelFullScreenCapture()
+            ToastWindow.show(message: L10n.fullScreenScreenshotFailed)
+        }
+        fullScreenDeadline = deadline
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5, execute: deadline)
+        fullScreenCancellation = ScreenSnapshotProvider.shared.capture(
+            targets: [target], excludingWindowNumbers: ToastWindow.captureExcludedWindowNumbers
+        ) { [weak self] event in
+            MainRunLoopScheduler.perform {
+                guard let self, self.fullScreenCaptureID == captureID else { return }
+                self.cancelFullScreenCapture()
+                guard case .image(_, let snapshot) = event,
+                      let controller = ImageEditLauncher.launch(
+                        generatedImage: ScreenCapturer.retinaImage(from: snapshot, pointSize: screen.frame.size),
+                        source: .fullScreen, onRequestFocusReturn: { restorer.restore() },
+                        onComplete: { [weak self] in self?.handleEditCompletion($0) }
+                      ) else { ToastWindow.show(message: L10n.fullScreenScreenshotFailed); return }
+                self.overlayController = controller
+                self.applyHotkeyState()
+            }
+        }
+    }
+
+    private func cancelFullScreenCapture() {
+        fullScreenCaptureID = nil
+        fullScreenDeadline?.cancel(); fullScreenDeadline = nil
+        fullScreenCancellation?(); fullScreenCancellation = nil
     }
 
     @discardableResult
     func handlePinnedImageEditRequest(_ image: NSImage, beforePresent: () -> Void) -> Bool {
-        guard overlayController == nil else { return false }
+        guard !captureInProgress else { return false }
         beforePresent()
         guard let controller = ImageEditLauncher.launch(generatedImage: image, source: .pin, keepsEditorAcrossSpaces: Defaults.pinAcrossSpaces,
                                                         onComplete: { [weak self] in self?.handleEditCompletion($0) }) else { return false }
@@ -95,7 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func startCapture(postCaptureAction: OverlayWindowController.PostCaptureAction = .edit) {
-        guard overlayController == nil else { return }
+        guard !captureInProgress else { return }
         let restorer = SourceAppFocusRestorer.captureFrontmostApplication()
         overlayController = OverlayWindowController(
             postCaptureAction: postCaptureAction,
