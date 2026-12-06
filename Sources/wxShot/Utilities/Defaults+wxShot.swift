@@ -15,7 +15,7 @@ extension Defaults {
     static var overlayTranslationSource: OverlayTranslationSource {
         get {
             OverlayTranslationSource(rawValue: defaults.string(forKey: "overlayTranslationSource") ?? "")
-                ?? .domesticFirst
+                ?? .autoGoogleFirst
         }
         set {
             defaults.set(newValue.rawValue, forKey: "overlayTranslationSource")

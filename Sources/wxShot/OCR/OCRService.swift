@@ -108,6 +108,10 @@ enum OCRService {
     /// Entry point for `--warm-ocr-cache`: compiles Rev 3 CPU models for short/medium/long Korean/Arabic/Thai/Latin/Russian
     /// line-width buckets into macOS's persistent disk cache, records the build stamp, and exits immediately.
     static func runWarmRev3CacheMain() {
+        // Also warm Rev 2 once (~0.2s) so the very first 0ms English/Chinese capture after install hits warm OS cache.
+        if let prewarmCG = makePrewarmCGImage() {
+            _ = autoreleasepool { performDirect(cgImage: prewarmCG, languages: overlayLanguages, mergeRows: false) }
+        }
         guard let cg = makeRev3WarmupImage() else { return }
         let req = makeRev3CPURequest()
         do {
@@ -122,10 +126,10 @@ enum OCRService {
         }
     }
 
-    /// Compact multi-script, multi-font-size bucket-coverage image (11pt body + 18pt heading + 26pt H1 across short/medium/long lines)
+    /// Compact multi-script, multi-font-size bucket-coverage image (12pt body + 18pt heading + 24/32pt short/long Korean)
     /// so macOS caches all common Vision Rev 3 CPU sequence-width buckets once (~0.2-0.7s forever after).
     static func makeRev3WarmupImage() -> CGImage? {
-        let w = 1600, h = 640
+        let w = 1600, h = 760
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -138,13 +142,15 @@ enum OCRService {
         gc.cgContext.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
         gc.cgContext.fill(CGRect(x: 0, y: 0, width: w / 2, height: h / 2))
         let rows: [(CGFloat, CGFloat, String)] = [
-            (26, 270, "가족관계교육이 궁금하거나 가족센터서비스를 이용하고 싶을 때"),
-            (18, 232, "프로젝트 설정 Settings & Permissions 자주 찾는 서비스 확인합니다"),
-            (12, 200, "한글   안내   한국어 테스트   자주 찾는 서비스 및 민원 신청 안내입니다   대한민국 공식 전자정부 누리집에서 다양한 행정서비스를 편리하게 이용할 수 있습니다."),
-            (12, 168, "Hi   Hello World   项目设置 Order Summary and Shipping Details for your package delivery today"),
-            (12, 136, "注文履歴と配送状況の確認 カスタマーサービスへのお問い合わせ Bestellübersicht Résumé de commande"),
-            (12, 104, "مرحب   ملخص الطلب وتفاصيل الشحن والتسليم المتوقع غدا بعد الظهر في جميع المناطق"),
-            (12, 72, "สวัสดี   สรุปคำสั่งซื้อและรายละเอียดการจัดส่งคาดว่าจะถึงวันพรุ่งนี้"),
+            (32, 330, "더 자세한 내용이"),
+            (24, 294, "궁금하면 AI가 답변해드립니다."),
+            (26, 254, "가족관계교육이 궁금하거나 가족센터서비스를 이용하고 싶을 때"),
+            (18, 220, "프로젝트 설정 Settings & Permissions 자주 찾는 서비스 확인합니다"),
+            (12, 190, "한글   안내   한국어 테스트   자주 찾는 서비스 및 민원 신청 안내입니다   대한민국 공식 전자정부 누리집에서 다양한 행정서비스를 편리하게 이용할 수 있습니다."),
+            (12, 160, "Hi   Hello World   项目设置 Order Summary and Shipping Details for your package delivery today"),
+            (12, 130, "注文履歴と配送状況の確認 カスタマーサービスへのお問い合わせ Bestellübersicht Résumé de commande"),
+            (12, 100, "مرحب   ملخص الطلب وتفاصيل الشحن والتسليم المتوقع غدا بعد الظهر في جميع المناطق"),
+            (12, 70, "สวัสดี   สรุปคำสั่งซื้อและรายละเอียดการจัดส่งคาดว่าจะถึงวันพรุ่งนี้"),
             (12, 40, "Привет   Сводка заказа и детали доставки в реальном времени Tóm tắt đơn hàng"),
         ]
         for (size, y, line) in rows {
@@ -197,7 +203,7 @@ enum OCRService {
                 if !isPrewarm { break }
                 let ok: Bool = autoreleasepool {
                     guard let cg = makePrewarmCGImage() else { return false }
-                    return recognizeRev3InWorker(cgImage: cg, mergeRows: false).status == 0
+                    return performDirect(cgImage: cg, languages: overlayLanguages, mergeRows: false) != nil
                 }
                 if !OCRWorkerWire.writeResponse(fd: outFD, status: ok ? 0 : 1, lines: []) { break }
                 continue
@@ -217,9 +223,11 @@ enum OCRService {
                 guard let cg = makeCGImage(rgbaData: pixels, width: Int(header.width), height: Int(header.height)) else {
                     return (1, [])
                 }
-                // Unified single-stage Apple Vision Rev 3 CPU handles all 33 languages cleanly without E5RT Code 13
-                // or Rev 2's high-confidence Chinese gibberish hallucinations on crisp 2x Retina Korean text.
-                return recognizeRev3InWorker(cgImage: cg, mergeRows: mergeRows)
+                // Stage 1 (warm reused worker) uses Rev 2 (~90ms, zero ANE compile stalls on EN/ZH/JA/EU);
+                // Stage 2 (one-shot isolated worker, useRev3=true) uses Rev 3 CPU and exits immediately (zero cross-res E5RT Code 13).
+                return useRev3
+                    ? recognizeRev3InWorker(cgImage: cg, mergeRows: mergeRows)
+                    : recognizeInWorker(cgImage: cg, mergeRows: mergeRows)
             }
             if !OCRWorkerWire.writeResponse(fd: outFD, status: result.status, lines: result.lines) { break }
             if useRev3 || result.status != 0 { break }
@@ -280,13 +288,76 @@ enum OCRService {
     }
 
     /// Decides whether Stage-1 Rev 2 output should escalate to Stage-2 multilingual OCR:
-    /// triggers on empty results OR low-confidence gibberish hallucinations (e.g. Rev 2 guessing Korean/Russian/Thai/Arabic as random CJK).
+    /// triggers on empty results, low-confidence hallucinations, OR high-confidence Rev 2 CJK gibberish
+    /// (e.g. crisp 2x Retina Korean misread as spaced single-char Hanzi with glued ASCII letters like "A叫亼量").
     static func shouldEscalateToRev3(_ lines: [RecognizedTextLine]) -> Bool {
         if lines.isEmpty { return true }
         let avgConf = lines.reduce(Float(0)) { $0 + $1.confidence } / Float(lines.count)
         let lowCount = lines.filter { $0.confidence <= 0.55 }.count
         let lowRatio = Float(lowCount) / Float(lines.count)
-        return avgConf < 0.72 || lowRatio >= 0.45
+        if avgConf < 0.72 || lowRatio >= 0.45 { return true }
+        return isRev2GibberishHallucination(lines)
+    }
+
+    /// Detects crisp-Retina Rev 2 hallucinations where Korean/non-Rev2 text is misread as high-confidence
+    /// nonsense Hanzi (95%+ single-char CJK words in NLTokenizer + spaces between Hanzi + single ASCII glued to Hanzi).
+    static func isRev2GibberishHallucination(_ lines: [RecognizedTextLine]) -> Bool {
+        guard !lines.isEmpty else { return false }
+        func isHanzi(_ s: UnicodeScalar) -> Bool {
+            (0x3400...0x4DBF).contains(s.value) || (0x4E00...0x9FFF).contains(s.value) || (0xF900...0xFAFF).contains(s.value)
+        }
+        func isLatin(_ s: UnicodeScalar) -> Bool {
+            (0x41...0x5A).contains(s.value) || (0x61...0x7A).contains(s.value)
+        }
+        var interCJKSpaceLines = 0, asciiGluedLines = 0
+        var singleCJKWords = 0, totalCJKWords = 0, totalCJK = 0
+        let tok = NLTokenizer(unit: .word)
+        for line in lines {
+            let text = line.text
+            let chars = Array(text)
+            var hasInterSpace = false, hasGluedASCII = false
+            for i in chars.indices {
+                if chars[i].unicodeScalars.contains(where: isHanzi) { totalCJK += 1 }
+                if chars[i] == " ", i > 0, i + 1 < chars.count,
+                   chars[i - 1].unicodeScalars.contains(where: isHanzi),
+                   chars[i + 1].unicodeScalars.contains(where: isHanzi) {
+                    hasInterSpace = true
+                }
+                if chars[i].unicodeScalars.allSatisfy(isLatin) {
+                    let prevH = i > 0 && chars[i - 1].unicodeScalars.contains(where: isHanzi)
+                    let nextH = i + 1 < chars.count && chars[i + 1].unicodeScalars.contains(where: isHanzi)
+                    let prevL = i > 0 && chars[i - 1].unicodeScalars.allSatisfy(isLatin)
+                    let nextL = i + 1 < chars.count && chars[i + 1].unicodeScalars.allSatisfy(isLatin)
+                    if (prevH || nextH) && !prevL && !nextL { hasGluedASCII = true }
+                }
+            }
+            if hasInterSpace { interCJKSpaceLines += 1 }
+            if hasGluedASCII { asciiGluedLines += 1 }
+            tok.string = text
+            tok.enumerateTokens(in: text.startIndex..<text.endIndex) { range, _ in
+                let hc = text[range].unicodeScalars.filter(isHanzi).count
+                if hc > 0 {
+                    totalCJKWords += 1
+                    if hc == 1 { singleCJKWords += 1 }
+                }
+                return true
+            }
+        }
+        // Short 1-4 line crops (e.g. Korean banner misread as "[1.00] 山号O" + "[1.00] AI"):
+        if lines.count <= 4 && totalCJK >= 2 {
+            let shortSingleRatio = totalCJKWords > 0 ? Double(singleCJKWords) / Double(totalCJKWords) : 1.0
+            let hasCommonZhLetterTerm = lines.contains { line in
+                ["A级", "B级", "C级", "B端", "C端", "X光", "T恤", "B超", "K歌", "U盘"].contains { line.text.contains($0) }
+            }
+            if !hasCommonZhLetterTerm && ((asciiGluedLines >= 1 && (totalCJK <= 6 || shortSingleRatio >= 0.50))
+                || (interCJKSpaceLines >= 1 && shortSingleRatio >= 0.75)) {
+                return true
+            }
+        }
+        guard totalCJK >= 8, totalCJKWords >= 6 else { return false }
+        let singleRatio = Double(singleCJKWords) / Double(totalCJKWords)
+        let lowRatio = Double(lines.filter { $0.confidence <= 0.55 }.count) / Double(lines.count)
+        return singleRatio >= 0.65 && (interCJKSpaceLines >= 2 || asciiGluedLines >= 2 || lowRatio >= 0.20)
     }
 
     /// Detects severe Stage-1 Rev 2 under-detection (e.g. Rev 2 hallucinates a single 2-char CJK token "州品"
@@ -380,8 +451,8 @@ enum OCRService {
     }
 
     /// Rasterizes a CGImage to sRGB RGBA for OCR only (screenshots & exports remain 100% lossless full Retina).
-    /// Caps longest side to `maxSide` (default 1800px) so 2x/3x Retina captures stay fast (~0.3-0.7s) while keeping normalized coords exact.
-    static func rasterizeSRGBRGBA(_ cg: CGImage, maxSide: Int = 1800) -> (width: Int, height: Int, data: Data)? {
+    /// Caps longest side to `maxSide` (default 2400px) so small 2x Retina badges remain crisp while 4K/5K captures stay fast.
+    static func rasterizeSRGBRGBA(_ cg: CGImage, maxSide: Int = 2400) -> (width: Int, height: Int, data: Data)? {
         let srcW = cg.width, srcH = cg.height
         guard srcW > 0, srcH > 0, srcW <= 16_384, srcH <= 16_384 else { return nil }
         let longest = max(srcW, srcH)
@@ -439,10 +510,30 @@ enum OCRService {
                     await withCheckedContinuation { cont in
                         ocrQueue.async {
                             defer { supervisor.endRealRequest() }
-                            let lines = supervisor.recognize(
+                            var lines = supervisor.recognize(
                                 executableURL: exe, width: raw.width, height: raw.height,
                                 rgbaData: raw.data, mergeRows: mergeRows, cancelToken: token
                             ) ?? RecognitionWork().recognize(cgImage: cg, mergeRows: mergeRows)
+                            // Stage 2: Fast Rev 2 handles EN/ZH/JA/EU in ~90ms with zero ANE compile stalls;
+                            // escalate to one-shot isolated Rev 3 CPU (exits immediately -> zero cross-res E5RT Code 13)
+                            // only for Korean/Russian/Arabic/Thai/Vietnamese or Rev 2 gibberish/under-detection.
+                            let gibberish = isRev2GibberishHallucination(lines)
+                            let underDetected = !gibberish && hasSignificantUncoveredInk(lines: lines, rgbaData: raw.data, width: raw.width, height: raw.height)
+                            let vietStripped = !gibberish && !underDetected && needsVietnameseDiacriticsPass(lines)
+                            let escalate = (shouldEscalateToRev3(lines) || underDetected)
+                                && hasVisibleInkContrast(rgbaData: raw.data, width: raw.width, height: raw.height)
+                            if (escalate || vietStripped) && !token.isCancelled {
+                                if let rev3 = supervisor.recognizeOneShotRev3(
+                                    executableURL: exe, width: raw.width, height: raw.height,
+                                    rgbaData: raw.data, mergeRows: mergeRows, cancelToken: token
+                                ), !rev3.isEmpty {
+                                    let rev2Avg = lines.isEmpty ? Float(0) : lines.reduce(Float(0)) { $0 + $1.confidence } / Float(lines.count)
+                                    let rev3Avg = rev3.reduce(Float(0)) { $0 + $1.confidence } / Float(rev3.count)
+                                    if lines.isEmpty || gibberish || vietStripped || underDetected || rev3Avg >= rev2Avg || rev3.count > lines.count {
+                                        lines = rev3
+                                    }
+                                }
+                            }
                             cont.resume(returning: lines)
                         }
                     }
@@ -633,26 +724,28 @@ enum OCRService {
             }
         }
 
-        /// One-shot isolated Vision Rev 3 pass (automaticallyDetectsLanguage = true) for Rev-3-only scripts
-        /// (Korean, Russian, Thai, Arabic, Vietnamese, etc.). Never touches the warm Rev 2 worker.
+        /// One-shot isolated Vision Rev 3 CPU pass (never touches warm Rev 2 worker; retries once if macOS
+        /// ANECompilerService throws post-compile E5RT Code 13 on the first freshly compiled bucket).
         func recognizeOneShotRev3(
             executableURL: URL, width: Int, height: Int, rgbaData: Data,
             mergeRows: Bool, cancelToken: CancelToken
         ) -> [RecognizedTextLine]? {
-            guard !cancelToken.isCancelled, let w = spawnWorker(executableURL: executableURL) else { return nil }
-            defer { terminate(w) }
-            let flags: UInt32 = (mergeRows ? 1 : 0) | 4
-            let inFD = w.stdinPipe.fileHandleForWriting.fileDescriptor
-            let outFD = w.stdoutPipe.fileHandleForReading.fileDescriptor
-            guard OCRWorkerWire.writeRequestHeader(fd: inFD, width: UInt32(width), height: UInt32(height), flags: flags) else {
-                return nil
+            for attempt in 0..<2 {
+                guard !cancelToken.isCancelled, let w = spawnWorker(executableURL: executableURL) else { return nil }
+                let flags: UInt32 = (mergeRows ? 1 : 0) | 4
+                let inFD = w.stdinPipe.fileHandleForWriting.fileDescriptor
+                let outFD = w.stdoutPipe.fileHandleForReading.fileDescriptor
+                let wroteHdr = OCRWorkerWire.writeRequestHeader(fd: inFD, width: UInt32(width), height: UInt32(height), flags: flags)
+                let wrotePixels = wroteHdr && rgbaData.withUnsafeBytes { buf -> Bool in
+                    guard let base = buf.baseAddress else { return false }
+                    return OCRWorkerWire.writeAll(fd: inFD, bytes: base, count: rgbaData.count)
+                }
+                let resp = wrotePixels ? OCRWorkerWire.readResponse(fd: outFD) : nil
+                terminate(w)
+                if let resp, resp.status == 0 { return resp.lines }
+                if attempt == 1 { return nil }
             }
-            let wrotePixels = rgbaData.withUnsafeBytes { buf -> Bool in
-                guard let base = buf.baseAddress else { return false }
-                return OCRWorkerWire.writeAll(fd: inFD, bytes: base, count: rgbaData.count)
-            }
-            guard wrotePixels, let resp = OCRWorkerWire.readResponse(fd: outFD), resp.status == 0 else { return nil }
-            return resp.lines
+            return nil
         }
 
         private func acquireWorker(executableURL: URL) -> (LiveWorker?, Bool) {

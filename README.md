@@ -22,10 +22,10 @@ A lightweight (~1.1 MB), pure-AppKit macOS screenshot & in-place image translati
 
 - **解决新版微信截图翻译按钮被隐藏，一键极速原位翻译（In-Place Overlay Translation）**：针对新版 macOS 微信将截图工具栏翻译按钮隐藏/折叠导致翻图繁琐的痛点，`wxShot+` 在主工具栏直接提供一键「翻译」入口——按 `⌥A` 框选后单击翻译即可直接在原截图画面上覆盖译文（非独立侧栏文本对比）。新增 [OverlayTranslationService.swift](Sources/wxShot/OCR/OverlayTranslationService.swift) 与 [OverlayTranslationRenderer.swift](Sources/wxShot/OCR/OverlayTranslationRenderer.swift)，自动采样原图背景色与墨迹前景色、统一同行字号与正文色阶（满足 WCAG 对比度）、按像素级安全留白展开译文不遮挡右侧文字，常见语种整页端到端约 **0.2~1.2 秒**出图。
 - **聚光灯反高亮标注（Spotlight）**：新增聚光灯工具，拖选画面重点区域即可保持选区内原图清晰高亮、自动将其余区域均匀压暗，支持同一张图绘制**多个聚光灯高亮区**并随时拖动位置、调整尺寸与撤销/重做，适合做操作指引、Bug 汇报与重点信息展示。
-- **多引擎极速翻译与 14 语种离线方向路由**：内置**有道**、**微软必应**、**谷歌**（clients5 / gtx）及 MyMemory 多通道备援，支持在设置页切换优先翻译源；结合 macOS 离线 `NLLanguageRecognizer` 显式映射英/日/韩/德/法/西/意/葡/俄/阿/泰/越/荷/印尼等 14 种语种方向并按语种小批并发（有道单批限幅 ≤600B 避免长韩文页 `HTTP 413`），所有外语统一译向中文，自动无损保护中英混排中已有中文片段，纯内存短语缓存（上限 128 条且空闲自动清空）、零磁盘残留。
-- **通用 UI 图标保护与像素墨团切割**：基于 `Unicode.GeneralCategory` 与与分辨率无关的像素列投影算法，自动按行高比例拆分独立控件并剥离首尾 UI 图标墨团（滑块、盾牌、操作栏、下拉箭头、进度环等），避免误将图标识别成文字并抹掉原图图标。
-- **独立隔离自愈 OCR 子进程（`--ocr-worker`）**：在同一二进制内新增纯内存匿名管道通信的短生命周期 OCR 子进程（20 秒空闲自动退出释放内存、90 秒寿命上限、触发截图时后台预热），统一采用 **Apple Vision Rev 3 CPU 模式**（`setComputeDevice(.cpu)` + 14 语种优先表 + 1800px OCR 限幅，不损原图 2× Retina 画质），彻底根除 macOS 27 `E5RT Code 13` 与 Rev 2 在高清 Retina 屏上将韩文误识成高置信度汉字的问题；安装后首启静默编译一次系统缓存即长期保持 0.1~0.9 秒全语种原生精度识别，零第三方依赖。
-- **属性测试与端到端回归测试套件**：新增 [Tests/OverlayTranslationTests/OverlayTranslationTests.swift](Tests/OverlayTranslationTests/OverlayTranslationTests.swift) 与 [scripts/run_overlay_tests.sh](scripts/run_overlay_tests.sh)，覆盖 48 项属性测试、不变量验证与真实 `--ocr-worker` 子进程端到端测试。
+- **多引擎极速翻译与 14 语种离线方向路由**：默认采用**谷歌优先**（不通或慢响应超过 600ms 时自动并行竞速有道/必应备援），支持在设置页切换优先翻译源；结合框选松手静默预识别（点击翻译零等待 OCR）、纯域名跳过与品牌词防级联重试，常见语种点击后约 **0.1~1.3 秒**出结果。内置 macOS 离线 `NLLanguageRecognizer` 显式映射英/日/韩/德/法/西/意/葡/俄/阿/泰/越/荷/印尼等 14 种语种方向并按语种小批并发（有道单批限幅 ≤600B 避免长韩文页 `HTTP 413`），所有外语统一译向中文，自动无损保护中英混排中已有中文片段，纯内存短语缓存（上限 128 条且空闲自动清空）、零磁盘残留。
+- **通用 UI 图标保护与像素墨团切割**：基于 `Unicode.GeneralCategory` 与与分辨率无关的像素列投影算法，自动按行高比例拆分独立控件并剥离首尾 UI 图标墨团（滑块、盾牌、操作栏、下拉箭头、进度环等），避免误将图标识别成文字并抹掉原图图标；同时完整保护单字韩文词（如 `홈`/`때`/`더`）与独立彩底徽章按钮，采用两趟绘制避免相邻行底色框互相裁切。
+- **独立隔离自愈 OCR 子进程（`--ocr-worker`）**：在同一二进制内新增纯内存匿名管道通信的短生命周期 OCR 子进程（20 秒空闲自动退出释放内存、90 秒寿命上限、触发截图时后台预热），Stage 1 采用 Apple Vision Rev 2 毫秒级覆盖中/英/日/欧（永不触发 ANE 编译卡顿与 `E5RT Code 13`），韩/俄/泰/阿/越及高清 2× Retina 乱码指纹自动升级至一次性隔离 **Apple Vision Rev 3 CPU 模式**（`setComputeDevice(.cpu)` + 14 语种优先表 + 2400px OCR 限幅，不损原图 2× Retina 画质）；安装后首启静默编译一次多字号系统缓存即长期保持亚秒级原生精度识别，零第三方依赖。
+- **属性测试与端到端回归测试套件**：新增 [Tests/OverlayTranslationTests/OverlayTranslationTests.swift](Tests/OverlayTranslationTests/OverlayTranslationTests.swift) 与 [scripts/run_overlay_tests.sh](scripts/run_overlay_tests.sh)，覆盖 50 项属性测试、不变量验证与真实 `--ocr-worker` 子进程端到端测试。
 
 ---
 
@@ -60,14 +60,15 @@ A lightweight (~1.1 MB), pure-AppKit macOS screenshot & in-place image translati
    ```
 3. 首次打开后前往 **系统设置 → 隐私与安全性 → 录屏与系统录音** 允许 `wxShot+`（如列表中尚未出现，点左下角 `+` 添加 `/Applications/wxShot+.app`）。
 4. 之后在任意界面按 `⌥A`（可在设置中自定义）即可使用。
-5. 首次打开新版后会在后台低优先级自动完成一次 Apple Vision 多语种系统缓存预热（完成后立即退出不占内存），之后韩/俄/泰/阿/越等全部语种均可零依赖离线毫秒级高精度识别。
+5. **默认翻译源说明**：默认使用**谷歌翻译优先**（译文稳定、多语种质量高）；若当前网络无法直连谷歌或响应超过 600ms，会自动并行竞速有道/必应兜底备援，也可在「设置 → 翻译源」中随时手动切换国内直连。
+6. 首次打开新版后会在后台低优先级自动完成一次 Apple Vision 多语种系统缓存预热（完成后立即退出不占内存），之后韩/俄/泰/阿/越等全部语种均可零依赖离线亚秒级高精度识别。
 
 ## 本地构建与测试 / Build & Test
 
 需要 macOS 14+ 与 Swift 5.9+ 工具链：
 
 ```bash
-# 运行 48 项属性测试与真实 --ocr-worker 端到端测试
+# 运行 50 项属性测试与真实 --ocr-worker 端到端测试
 ./scripts/run_overlay_tests.sh
 
 # 构建 dist/wxShot+.app（~1.1 MB）

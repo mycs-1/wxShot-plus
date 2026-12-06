@@ -3,15 +3,15 @@ import Foundation
 import NaturalLanguage
 
 enum OverlayTranslationSource: String, CaseIterable, Sendable {
+    case autoGoogleFirst
     case domesticFirst
     case bingFirst
-    case autoGoogleFirst
 
     var displayTitle: String {
         switch self {
+        case .autoGoogleFirst: return "谷歌优先（默认 · 不通自动切有道 / 必应）"
         case .domesticFirst: return "国内极速（有道优先 / 微软必应自动备援）"
         case .bingFirst: return "国内精翻（微软必应优先 / 有道自动备援）"
-        case .autoGoogleFirst: return "谷歌优先（不通自动切有道 / 微软必应）"
         }
     }
 }
@@ -191,13 +191,19 @@ enum OverlayTranslationService {
         image: NSImage,
         preferredTargetLanguage: String? = nil,
         sourcePreference: OverlayTranslationSource? = nil,
+        precomputedFragments: [RecognizedTextLine]? = nil,
         transport: @escaping HTTPTransport = defaultTransport
     ) async throws -> [TranslatedOverlayItem] {
         guard let pixelBuffer = OverlayPixelBuffer(nsImage: image) else { throw OverlayTranslationError.imageUnavailable }
         let effectivePref = sourcePreference ?? Defaults.overlayTranslationSource
         // Overlap Bing token bootstrap with Vision OCR when cold or near expiry.
         if effectivePref == .bingFirst { prewarmConnection(preference: .bingFirst, transport: transport) }
-        let fragments = await OCRService.recognizeRawFragments(image: image)
+        let fragments: [RecognizedTextLine]
+        if let precomputedFragments {
+            fragments = precomputedFragments
+        } else {
+            fragments = await OCRService.recognizeRawFragments(image: image)
+        }
         try Task.checkCancellation()
         guard !fragments.isEmpty else { return [] }
 
@@ -401,9 +407,16 @@ enum OverlayTranslationService {
                             if !leading && ch.isNumber { return false } // Keep trailing digits like "Gemini 4"
                             return true
                         }
-                        // Single isolated CJK char on edge when remaining tokens have zero CJK -> icon hallucination
-                        let otherHasCJK = toks.indices.contains { !idxs.contains($0) && toks[$0].text.unicodeScalars.contains(where: isCJKIdeograph) }
-                        if !otherHasCJK { return true }
+                        // Single isolated Chinese Hanzi icon hallucination on edge of pure Latin text (e.g. "菲 Powertools").
+                        // Never strip 1-char Korean Hangul ("때", "더", "홈"), Japanese Kana ("の"), or other non-Hanzi words!
+                        if t.unicodeScalars.allSatisfy(isCJKIdeograph) {
+                            let otherHasCJKOrAsian = toks.indices.contains { idx in
+                                !idxs.contains(idx) && toks[idx].text.unicodeScalars.contains { s in
+                                    isCJKIdeograph(s) || (0x3040...0x30FF).contains(s.value) || (0xAC00...0xD7AF).contains(s.value)
+                                }
+                            }
+                            if !otherHasCJKOrAsian { return true }
+                        }
                     }
                     if t.count == 2 && t.allSatisfy({ $0.isASCII && $0.isNumber }) { return true } // e.g. "08" over grid icon
                     return false
@@ -504,12 +517,15 @@ enum OverlayTranslationService {
                 let gap = frag.boundingBox.minX - curBox.maxX
                 let isCheckbox = curText == "口" && !(frag.text.first?.isCJKOrPunctuation == true)
                 let separatedByControlGap = pixelBuffer.map { pb in
-                    let bg = pb.sampleColors(forNormalized: curBox).background
+                    let curBg = pb.sampleColors(forNormalized: curBox).background
+                    let fragBg = pb.sampleColors(forNormalized: frag.boundingBox).background
+                    // Never merge fragments sitting on different surface colors (e.g. gray card title next to blue/gray badge pill).
+                    if curBg.colorDistance(to: fragBg) > 0.12 { return true }
                     return pb.hasWideControlGap(
                         x0Norm: curBox.maxX, x1Norm: frag.boundingBox.minX,
                         yMinNorm: min(curBox.minY, frag.boundingBox.minY),
                         yMaxNorm: max(curBox.maxY, frag.boundingBox.maxY),
-                        background: bg
+                        background: curBg
                     )
                 } ?? false
                 if !curTrimmedRight && !isCheckbox && !separatedByControlGap && gap <= charW * 2.2 && gap >= -min(curBox.height, frag.boundingBox.height) * 0.5 {
@@ -835,7 +851,7 @@ enum OverlayTranslationService {
     @inline(never)
     static func translateBatch(
         _ texts: [String], targetLanguage: String,
-        sourcePreference: OverlayTranslationSource = .domesticFirst,
+        sourcePreference: OverlayTranslationSource = .autoGoogleFirst,
         transport: @escaping HTTPTransport = defaultTransport
     ) async throws -> [String] {
         guard !texts.isEmpty else { return [] }
@@ -915,21 +931,98 @@ enum OverlayTranslationService {
         text.unicodeScalars.contains { (0x0900...0x097F).contains($0.value) } // Devanagari (Hindi/Marathi) -> Bing/Google
     }
 
+    /// Short 1-2 word pure-ASCII brand/proper-noun/code token (e.g. "T3 Code", "GitHub", "iPhone") that a primary
+    /// translator legitimately leaves unchanged — must NOT trigger a 4-provider serial waterfall retry.
+    private static func isShortPureASCIIProperToken(_ text: String) -> Bool {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, t.count <= 24, t.unicodeScalars.allSatisfy({ $0.isASCII }) else { return false }
+        let words = t.split { $0.isWhitespace }
+        return words.count <= 2
+    }
+
+    private static func invokeProvider(
+        _ provider: ProviderKind, subChunk: [String], targetLanguage: String, transport: @escaping HTTPTransport
+    ) async throws -> [String] {
+        switch provider {
+        case .googleClients5:
+            let r = try await translateViaGoogleClients5(subChunk, targetLanguage: targetLanguage, transport: transport)
+            runtimeState.clearGoogleCooldown()
+            return r
+        case .googleGtx:
+            let r = try await translateViaGoogleGtx(subChunk, targetLanguage: targetLanguage, transport: transport)
+            runtimeState.clearGoogleCooldown()
+            return r
+        case .bingCN: return try await translateViaBingCN(subChunk, targetLanguage: targetLanguage, transport: transport)
+        case .youdaoMobile: return try await translateViaYoudaoMobile(subChunk, targetLanguage: targetLanguage, transport: transport)
+        case .myMemory: return try await translateViaMyMemory(subChunk, targetLanguage: targetLanguage, transport: transport)
+        }
+    }
+
+    /// Races primary provider against a fast domestic hedge after `delayMs` if primary hasn't answered yet;
+    /// cancels the slower request immediately on first valid response so click-to-result stays strictly < 2s.
+    private static func runProviderWithHedge(
+        primary: ProviderKind, hedge: ProviderKind, delayMs: UInt64,
+        subChunk: [String], targetLanguage: String, wantChinese: Bool,
+        transport: @escaping HTTPTransport
+    ) async throws -> (provider: ProviderKind, results: [String]) {
+        try await withThrowingTaskGroup(of: (ProviderKind, [String])?.self) { group in
+            group.addTask {
+                do {
+                    let r = try await invokeProvider(primary, subChunk: subChunk, targetLanguage: targetLanguage, transport: transport)
+                    return (primary, r)
+                } catch {
+                    if error is CancellationError { throw error }
+                    if primary == .googleClients5, error is URLError { runtimeState.markGoogleUnavailable() }
+                    return nil
+                }
+            }
+            group.addTask {
+                try await Task.sleep(nanoseconds: delayMs * 1_000_000)
+                try Task.checkCancellation()
+                do {
+                    let r = try await invokeProvider(hedge, subChunk: subChunk, targetLanguage: targetLanguage, transport: transport)
+                    return (hedge, r)
+                } catch {
+                    if error is CancellationError { throw error }
+                    return nil
+                }
+            }
+            var bestFallback: (ProviderKind, [String])?
+            for try await outcome in group {
+                guard let (prov, res) = outcome, res.count == subChunk.count else { continue }
+                let failedIndices = subChunk.indices.filter { wantChinese && !isValidChineseTranslation(source: subChunk[$0], translated: res[$0]) }
+                let onlyShortBrandsLeft = failedIndices.allSatisfy { isShortPureASCIIProperToken(subChunk[$0]) }
+                if failedIndices.isEmpty || (onlyShortBrandsLeft && (failedIndices.count < subChunk.count || subChunk.allSatisfy(isShortPureASCIIProperToken))) {
+                    group.cancelAll()
+                    return (prov, res)
+                }
+                if bestFallback == nil { bestFallback = (prov, res) }
+            }
+            if let bestFallback { return bestFallback }
+            throw OverlayTranslationError.allProvidersFailed("\(primary)/\(hedge) hedged call failed")
+        }
+    }
+
     @inline(never)
     private static func translateChunkWithFallback(
         _ chunk: [String], targetLanguage: String,
         sourcePreference: OverlayTranslationSource, transport: @escaping HTTPTransport
     ) async throws -> [String] {
         var errors: [String] = [], googleFails = 0, skipSecondGoogle = false
+        var providersSucceeded = 0, hedgeTried: ProviderKind?
         let wantChinese = isChineseTarget(targetLanguage)
         var resolved = Array(repeating: "", count: chunk.count)
         var softFallback = Array(repeating: "", count: chunk.count)
         var hasSoftFallback = Array(repeating: false, count: chunk.count)
         var unresolved = Array(chunk.indices)
 
-        for provider in providerOrder(for: sourcePreference, googleInCooldown: runtimeState.isGoogleInCooldown()) {
+        let order = providerOrder(for: sourcePreference, googleInCooldown: runtimeState.isGoogleInCooldown())
+        for (provIndex, provider) in order.enumerated() {
             guard !unresolved.isEmpty else { break }
             if skipSecondGoogle && provider == .googleGtx { continue }
+            if provider == hedgeTried { continue }
+            // Never stall +1.4s on slow overseas MyMemory when a primary provider already returned a valid response.
+            if provider == .myMemory && providersSucceeded > 0 { break }
             // Skip Youdao for scripts it cannot translate (Devanagari) so Bing/Google handle them directly.
             let candidateIndices: [Int]
             if provider == .youdaoMobile && wantChinese {
@@ -941,18 +1034,27 @@ enum OverlayTranslationService {
             let subChunk = candidateIndices.map { chunk[$0] }
             do {
                 let res: [String]
-                switch provider {
-                case .googleClients5:
-                    res = try await translateViaGoogleClients5(subChunk, targetLanguage: targetLanguage, transport: transport)
-                    runtimeState.clearGoogleCooldown()
-                case .googleGtx:
-                    res = try await translateViaGoogleGtx(subChunk, targetLanguage: targetLanguage, transport: transport)
-                    runtimeState.clearGoogleCooldown()
-                case .bingCN: res = try await translateViaBingCN(subChunk, targetLanguage: targetLanguage, transport: transport)
-                case .youdaoMobile: res = try await translateViaYoudaoMobile(subChunk, targetLanguage: targetLanguage, transport: transport)
-                case .myMemory: res = try await translateViaMyMemory(subChunk, targetLanguage: targetLanguage, transport: transport)
+                // Speculative hedge on the primary provider when Google/Bing takes >600-750ms: fires fast Youdao (~150ms) in parallel!
+                let canHedgeYoudao = provIndex == 0 && wantChinese
+                    && (provider == .googleClients5 || provider == .bingCN)
+                    && !subChunk.contains(where: containsYoudaoUnsupportedScript)
+                if canHedgeYoudao {
+                    let delayMs: UInt64 = (provider == .googleClients5) ? 600 : 750
+                    let hedged = try await runProviderWithHedge(
+                        primary: provider, hedge: .youdaoMobile, delayMs: delayMs,
+                        subChunk: subChunk, targetLanguage: targetLanguage, wantChinese: wantChinese,
+                        transport: transport
+                    )
+                    res = hedged.results
+                    if hedged.provider == .youdaoMobile {
+                        hedgeTried = .youdaoMobile
+                        if provider == .googleClients5 { skipSecondGoogle = true }
+                    }
+                } else {
+                    res = try await invokeProvider(provider, subChunk: subChunk, targetLanguage: targetLanguage, transport: transport)
                 }
                 if res.count == subChunk.count {
+                    providersSucceeded += 1
                     var newlyResolved = Set<Int>()
                     for (off, origIdx) in candidateIndices.enumerated() {
                         let outText = res[off]
@@ -967,13 +1069,21 @@ enum OverlayTranslationService {
                     if !newlyResolved.isEmpty {
                         unresolved.removeAll { newlyResolved.contains($0) }
                     }
+                    // If a full-coverage provider returned HTTP 200 and only short pure-ASCII brand/proper-noun
+                    // tokens remained unchanged (e.g. inbox sender names "DevCode", "CloudAuth"), stop immediately
+                    // instead of wasting 3-5 seconds cascading through every backup provider!
+                    if !unresolved.isEmpty,
+                       (provider == .googleClients5 || provider == .bingCN || provider == .youdaoMobile),
+                       unresolved.allSatisfy({ hasSoftFallback[$0] && isShortPureASCIIProperToken(chunk[$0]) }) {
+                        break
+                    }
                 }
             } catch {
                 if error is CancellationError { throw error }
                 if provider == .googleClients5 || provider == .googleGtx {
                     googleFails += 1
                     if provider == .googleClients5, error is URLError {
-                        // Fast-fail straight to domestic providers on Google network/timeout errors (keeps <3s SLA).
+                        // Fast-fail straight to domestic providers on Google network/timeout errors (keeps <2s SLA).
                         skipSecondGoogle = true
                         runtimeState.markGoogleUnavailable()
                     } else if googleFails >= 2 {
@@ -1393,9 +1503,14 @@ enum OverlayTranslationService {
     }
 
     private static func looksLikePureURLOrEmail(_ text: String) -> Bool {
-        guard !text.contains(" ") else { return false }
-        let l = text.lowercased()
-        return l.hasPrefix("http://") || l.hasPrefix("https://") || l.hasPrefix("www.") || (text.contains("@") && text.contains("."))
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !t.isEmpty, !t.contains(" ") else { return false }
+        let l = t.lowercased()
+        if l.hasPrefix("http://") || l.hasPrefix("https://") || l.hasPrefix("www.") || (t.contains("@") && t.contains(".")) {
+            return true
+        }
+        // Pure domain name (e.g. "Example.com", "shop.demo.io") has no Chinese translation.
+        return t.contains(".") && t.range(of: #"^[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,10}$"#, options: .regularExpression) != nil
     }
 
     private static func isCJKIdeograph(_ s: UnicodeScalar) -> Bool {

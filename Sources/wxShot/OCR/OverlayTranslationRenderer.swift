@@ -256,7 +256,8 @@ struct OverlayPixelBuffer: Sendable {
     func sampleColors(forNormalized box: CGRect) -> (background: OverlayRGBA, foreground: OverlayRGBA) {
         let rect = pixelRect(forNormalized: box)
         let boxW = max(1, rect.x1 - rect.x0), boxH = max(1, rect.y1 - rect.y0)
-        let pad = max(2, min(4, boxH / 6))
+        // Keep perimeter ring tight (1px on <=23px pill badges, 2px on larger text) so small pill buttons sample their own fill instead of the outer card.
+        let pad = max(1, min(2, boxH / 12))
         let stepX = max(1, boxW / 64), stepY = max(1, boxH / 20)
         let topY = max(0, rect.y0 - pad), bottomY = min(height - 1, rect.y1 - 1 + pad)
         let leftX = max(0, rect.x0 - pad), rightX = min(width - 1, rect.x1 - 1 + pad)
@@ -572,37 +573,42 @@ struct OverlayPixelBuffer: Sendable {
 
         let rect = pixelRect(forNormalized: box)
         let maxPixelX = min(width - 1, Int(floor(safeLimit * CGFloat(width))))
-        let stepX = max(2, width / 400)
-        let insetY = max(0, (rect.y1 - rect.y0) / 5)
+        let stepX = max(1, width / 800)
+        let insetY = max(0, (rect.y1 - rect.y0) / 8)
         let yStart = min(height - 1, rect.y0 + insetY)
         let yEnd = max(yStart, min(height - 1, rect.y1 - 1 - insetY))
+        let stepY = max(1, (yEnd - yStart) / 14)
         let bgR = Int((background.r * 255).rounded())
         let bgG = Int((background.g * 255).rounded())
         let bgB = Int((background.b * 255).rounded())
-        let mismatchDistSq = 650 // (0.10 * 255)^2
+        let mismatchDistSq = 520 // catches subtle light-blue '>' chevrons & dividers
 
         let ptr = backing.ptr
         var lastCleanX = rect.x1
+        var hitObstacle = false
         var x = rect.x1 + stepX
         while x <= maxPixelX {
-            var mismatch = 0, total = 0
-            if yEnd == yStart {
-                total = 1
-                let c = Self.readRGB(ptr, offset: yStart * bytesPerRow + x * 4, isBGRA: isBGRA, isPremultiplied: isPremultiplied)
+            var mismatch = 0
+            var y = yStart
+            while y <= yEnd {
+                let c = Self.readRGB(ptr, offset: y * bytesPerRow + x * 4, isBGRA: isBGRA, isPremultiplied: isPremultiplied)
                 let dr = c.r - bgR, dg = c.g - bgG, db = c.b - bgB
-                if dr * dr + dg * dg + db * db > mismatchDistSq { mismatch = 1 }
-            } else {
-                for i in 0..<5 {
-                    let y = yStart + (yEnd - yStart) * i / 4
-                    total += 1
-                    let c = Self.readRGB(ptr, offset: y * bytesPerRow + x * 4, isBGRA: isBGRA, isPremultiplied: isPremultiplied)
-                    let dr = c.r - bgR, dg = c.g - bgG, db = c.b - bgB
-                    if dr * dr + dg * dg + db * db > mismatchDistSq { mismatch += 1 }
+                if dr * dr + dg * dg + db * db > mismatchDistSq {
+                    mismatch += 1
+                    if mismatch >= 2 || yStart == yEnd { break }
                 }
+                y += stepY
             }
-            if mismatch * 5 > total { break }
+            if mismatch >= 2 || (yStart == yEnd && mismatch >= 1) {
+                hitObstacle = true
+                break
+            }
             lastCleanX = x
             x += stepX
+        }
+        if hitObstacle {
+            let guardMargin = max(4, min(14, (rect.y1 - rect.y0) / 4))
+            lastCleanX = max(rect.x1, lastCleanX - guardMargin)
         }
         return min(safeLimit, max(box.maxX, CGFloat(lastCleanX) / CGFloat(width)))
     }
@@ -644,12 +650,23 @@ struct OverlayPixelBuffer: Sendable {
 }
 
 enum OverlayTranslationRenderer {
+    private struct PreparedDraw {
+        let patchRect: CGRect
+        let backgroundColor: OverlayRGBA
+        let drawForeground: (CGContext) -> Void
+    }
+
     static func draw(items: [TranslatedOverlayItem], in context: CGContext, bounds: NSRect) {
         guard !items.isEmpty, bounds.width > 1, bounds.height > 1 else { return }
+        let prepared = items.compactMap { prepareItem($0, bounds: bounds) }
+        guard !prepared.isEmpty else { return }
         context.saveGState()
         context.setAllowsAntialiasing(true); context.setShouldAntialias(true)
         context.setAllowsFontSmoothing(true); context.setShouldSmoothFonts(true)
-        for item in items { drawItem(item, in: context, bounds: bounds) }
+        // Two-pass rendering: fill all erase patches first, then draw all text on top so tightly stacked
+        // lines can never have their bottom strokes clipped by the next line's background patch.
+        for p in prepared { fillPatch(p.patchRect, color: p.backgroundColor, in: context) }
+        for p in prepared { p.drawForeground(context) }
         context.restoreGState()
     }
 
@@ -676,14 +693,14 @@ enum OverlayTranslationRenderer {
         return out
     }
 
-    private static func drawItem(_ item: TranslatedOverlayItem, in context: CGContext, bounds: NSRect) {
+    private static func prepareItem(_ item: TranslatedOverlayItem, bounds: NSRect) -> PreparedDraw? {
         let box = OverlayPixelBuffer.sanitizeNormalized(item.boundingBox)
-        guard box.width > 0, box.height > 0 else { return }
+        guard box.width > 0, box.height > 0 else { return nil }
         let rawRect = CGRect(x: bounds.minX + box.minX * bounds.width, y: bounds.minY + box.minY * bounds.height,
                              width: box.width * bounds.width, height: box.height * bounds.height)
         let lineH = max(8, item.averageLineHeight * bounds.height)
         let eraseRect = rawRect.insetBy(dx: -min(5, max(1.5, lineH * 0.12)), dy: -min(4, max(1.0, lineH * 0.10))).intersection(bounds)
-        guard eraseRect.width >= 2, eraseRect.height >= 2 else { return }
+        guard eraseRect.width >= 2, eraseRect.height >= 2 else { return nil }
 
         let safeMaxX = bounds.minX + min(1, max(box.maxX, item.safeMaxX)) * bounds.width
         let safeMinY = bounds.minY + min(box.minY, max(0, item.safeMinY)) * bounds.height
@@ -692,19 +709,19 @@ enum OverlayTranslationRenderer {
         let weight: NSFont.Weight = baseFontSize >= 24 ? .medium : .regular
 
         if item.lineCount <= 1 {
-            drawSingleLine(item: item, rawRect: rawRect, eraseRect: eraseRect,
-                           opticalCenterY: bounds.minY + item.opticalMidYNorm * bounds.height,
-                           maxExpandW: maxExpandW, baseFontSize: baseFontSize, weight: weight, bounds: bounds, in: context)
+            return prepareSingleLine(item: item, rawRect: rawRect, eraseRect: eraseRect,
+                                     opticalCenterY: bounds.minY + item.opticalMidYNorm * bounds.height,
+                                     maxExpandW: maxExpandW, baseFontSize: baseFontSize, weight: weight, bounds: bounds)
         } else {
-            drawMultiLine(item: item, rawRect: rawRect, eraseRect: eraseRect,
-                          maxExpandW: maxExpandW, safeMinY: safeMinY, baseFontSize: baseFontSize, weight: weight, bounds: bounds, in: context)
+            return prepareMultiLine(item: item, rawRect: rawRect, eraseRect: eraseRect,
+                                    maxExpandW: maxExpandW, safeMinY: safeMinY, baseFontSize: baseFontSize, weight: weight, bounds: bounds)
         }
     }
 
-    private static func drawSingleLine(
+    private static func prepareSingleLine(
         item: TranslatedOverlayItem, rawRect: CGRect, eraseRect: CGRect, opticalCenterY: CGFloat,
-        maxExpandW: CGFloat, baseFontSize: CGFloat, weight: NSFont.Weight, bounds: NSRect, in context: CGContext
-    ) {
+        maxExpandW: CGFloat, baseFontSize: CGFloat, weight: NSFont.Weight, bounds: NSRect
+    ) -> PreparedDraw {
         let minFont = min(baseFontSize, max(8.5, baseFontSize * 0.72))
         var chosenSize = baseFontSize
         var width = measureLineWidth(item.translatedText, fontSize: chosenSize, weight: weight)
@@ -717,7 +734,6 @@ enum OverlayTranslationRenderer {
         let patchRight = min(bounds.maxX, max(eraseRect.maxX, rawRect.minX + targetW + 2))
         let patchRect = CGRect(x: eraseRect.minX, y: eraseRect.minY,
                                width: max(eraseRect.width, patchRight - eraseRect.minX), height: eraseRect.height).intersection(bounds)
-        fillPatch(patchRect, color: item.backgroundColor, in: context)
 
         let attrs: [NSAttributedString.Key: Any] = [
             .font: NSFont.systemFont(ofSize: chosenSize, weight: weight),
@@ -732,18 +748,20 @@ enum OverlayTranslationRenderer {
         CTLineGetTypographicBounds(drawLine, &ascent, &descent, &leading)
         let centerY = min(max(opticalCenterY, eraseRect.minY + ascent * 0.45), eraseRect.maxY - ascent * 0.45)
 
-        context.saveGState()
-        context.clip(to: patchRect)
-        context.textMatrix = .identity
-        context.textPosition = CGPoint(x: rawRect.minX, y: centerY - (ascent - descent) * 0.5)
-        CTLineDraw(drawLine, context)
-        context.restoreGState()
+        return PreparedDraw(patchRect: patchRect, backgroundColor: item.backgroundColor) { context in
+            context.saveGState()
+            context.clip(to: patchRect)
+            context.textMatrix = .identity
+            context.textPosition = CGPoint(x: rawRect.minX, y: centerY - (ascent - descent) * 0.5)
+            CTLineDraw(drawLine, context)
+            context.restoreGState()
+        }
     }
 
-    private static func drawMultiLine(
+    private static func prepareMultiLine(
         item: TranslatedOverlayItem, rawRect: CGRect, eraseRect: CGRect, maxExpandW: CGFloat,
-        safeMinY: CGFloat, baseFontSize: CGFloat, weight: NSFont.Weight, bounds: NSRect, in context: CGContext
-    ) {
+        safeMinY: CGFloat, baseFontSize: CGFloat, weight: NSFont.Weight, bounds: NSRect
+    ) -> PreparedDraw? {
         let minFont = min(baseFontSize, max(8.5, baseFontSize * 0.68))
         let drawW = max(rawRect.width, min(maxExpandW, rawRect.width * 1.12))
         let maxH = max(rawRect.height * 1.08, rawRect.maxY - safeMinY)
@@ -764,18 +782,19 @@ enum OverlayTranslationRenderer {
         let patchRect = CGRect(x: eraseRect.minX, y: patchMinY,
                                width: max(eraseRect.width, patchRight - eraseRect.minX),
                                height: max(eraseRect.height, eraseRect.maxY - patchMinY)).intersection(bounds)
-        fillPatch(patchRect, color: item.backgroundColor, in: context)
 
         let textRect = CGRect(x: rawRect.minX, y: max(patchRect.minY, rawRect.maxY - neededH),
                               width: min(drawW, patchRect.maxX - rawRect.minX),
                               height: min(neededH, rawRect.maxY - patchRect.minY))
-        guard textRect.width > 1, textRect.height > 1 else { return }
+        guard textRect.width > 1, textRect.height > 1 else { return nil }
         let frame = CTFramesetterCreateFrame(CTFramesetterCreateWithAttributedString(attr), CFRange(location: 0, length: 0), CGPath(rect: textRect, transform: nil), nil)
-        context.saveGState()
-        context.clip(to: patchRect)
-        context.textMatrix = .identity
-        CTFrameDraw(frame, context)
-        context.restoreGState()
+        return PreparedDraw(patchRect: patchRect, backgroundColor: item.backgroundColor) { context in
+            context.saveGState()
+            context.clip(to: patchRect)
+            context.textMatrix = .identity
+            CTFrameDraw(frame, context)
+            context.restoreGState()
+        }
     }
 
     private static func fillPatch(_ rect: CGRect, color: OverlayRGBA, in context: CGContext) {

@@ -716,7 +716,7 @@ struct OverlayTestRunner {
 
         await runTest("Regression: HUDSlider straight-line render & mosaic concentration live adjustment works right after drawing") {
             await MainActor.run {
-                expect(Defaults.overlayTranslationSource == .domesticFirst || Defaults.defaults.object(forKey: "overlayTranslationSource") != nil,
+                expect(Defaults.overlayTranslationSource == .autoGoogleFirst || Defaults.defaults.object(forKey: "overlayTranslationSource") != nil,
                        "Default translation source should be domesticFirst")
 
                 // 1. Verify live mosaic concentration slider mutates the just-drawn (unselected) mosaic + supports undo
@@ -2133,7 +2133,7 @@ struct OverlayTestRunner {
                 }
             }
             let warmCG = OCRService.makeRev3WarmupImage()
-            expect(warmCG != nil && warmCG!.width == 1600 && warmCG!.height == 640, "Bug #32: multi-script warmup bucket image must build cleanly")
+            expect(warmCG != nil && warmCG!.width == 1600 && warmCG!.height == 760, "Bug #32: multi-script warmup bucket image must build cleanly")
             let korFrag = RecognizedTextLine(
                 text: "자주 찾는 서비스",
                 boundingBox: CGRect(x: 0.1, y: 0.88, width: 0.144, height: 0.04),
@@ -2291,10 +2291,10 @@ struct OverlayTestRunner {
             expect(req.recognitionLanguages.contains("zh-Hans") && req.recognitionLanguages.contains("ko-KR") && req.recognitionLanguages.contains("en-US"),
                    "Bug #35: Rev 3 CPU must include zh-Hans/en-US/ko-KR language priority: \(req.recognitionLanguages)")
 
-            // 2. OCR rasterizer caps 3000x1500 Retina images to 1800x900 (preserving exact 2:1 aspect ratio)
+            // 2. OCR rasterizer caps 3000x1500 Retina images to 2400x1200 (preserving exact 2:1 aspect ratio)
             let bigRep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 3000, pixelsHigh: 1500, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
             if let bigCG = bigRep.cgImage, let scaled = OCRService.rasterizeSRGBRGBA(bigCG) {
-                expect(scaled.width == 1800 && scaled.height == 900, "Bug #35: OCR 1800px cap mismatch: \(scaled.width)x\(scaled.height)")
+                expect(scaled.width == 2400 && scaled.height == 1200, "Bug #35: OCR 2400px cap mismatch: \(scaled.width)x\(scaled.height)")
             } else {
                 expect(false, "Bug #35: rasterizeSRGBRGBA failed on 3000x1500 image")
             }
@@ -2320,6 +2320,140 @@ struct OverlayTestRunner {
             let (calls, maxBody) = stats.read()
             expect(out.count == 12 && calls >= 2 && maxBody < 2400,
                    "Bug #35: Youdao must split long Korean payloads below 413 threshold (calls=\(calls), maxBody=\(maxBody)B)")
+            OverlayTranslationService.resetRuntimeCaches()
+        }
+
+        await runTest("Property [Bug #36]: Rev2 Retina Korean gibberish guard, 1-char Hangul preservation, pill bg isolation, thin chevron probe & 2-pass render") {
+            let b = CGRect(x: 0.1, y: 0.5, width: 0.4, height: 0.04)
+            // 1. High-confidence crisp 2x Retina Korean gibberish triggers Rev 3 escalation; real Chinese/ZH+EN/Japanese do NOT
+            let koGibberish = [
+                "卫号 婴 季丛卧 A叫亼量 到g个 别合L味", "显号 豆フフ f圳", "外孙刚卫号量刚要养号不李M",
+                "• 奔州日 外荟卫号O", "-7 卫号号 早早，早呈， 全号鹫 个 g呈号天匙a告", "Po2吧上G",
+            ].map { RecognizedTextLine(text: $0, boundingBox: b, confidence: 0.90) }
+            expect(OCRService.shouldEscalateToRev3(koGibberish), "Bug #36: high-conf Retina Korean gibberish must escalate to Rev 3")
+            let realZhEn = [
+                "项目设置与权限管理", "您与“示例音乐”共享了一些账号数据",
+                "打开 Finder 查看 dist/wxShot+.dmg 安装包", "注文履歴と配送状況の確認",
+            ].map { RecognizedTextLine(text: $0, boundingBox: b, confidence: 1.0) }
+            expect(!OCRService.shouldEscalateToRev3(realZhEn), "Bug #36: real Chinese/ZH+EN/Japanese must stay on ~90ms Rev 2 fast path")
+
+            // 2. Single-char Hangul edge words ("때", "더", "홈") must NOT be stripped as icon blobs
+            let canvasW = 600, canvasH = 120
+            let rep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: canvasW, pixelsHigh: canvasH, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            rep.size = NSSize(width: canvasW, height: canvasH)
+            let gc = NSGraphicsContext(bitmapImageRep: rep)!
+            NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = gc
+            gc.cgContext.setFillColor(CGColor(srgbRed: 0.96, green: 0.96, blue: 0.97, alpha: 1))
+            gc.cgContext.fill(CGRect(x: 0, y: 0, width: canvasW, height: canvasH))
+            // Draw black word blob + gap + 1-char Hangul "때" blob on row 1 (y=70..94)
+            gc.cgContext.setFillColor(CGColor(srgbRed: 0.1, green: 0.1, blue: 0.1, alpha: 1))
+            gc.cgContext.fill(CGRect(x: 40, y: 74, width: 160, height: 18))
+            gc.cgContext.fill(CGRect(x: 214, y: 74, width: 16, height: 18)) // gap=14px >= 0.32*20, width=16px <= 1.15*20
+            // Draw blue pill button on row 2 (x=210..270, y=20..44) next to card text (x=40..195)
+            gc.cgContext.setFillColor(CGColor(srgbRed: 0.14, green: 0.43, blue: 0.96, alpha: 1))
+            gc.cgContext.fill(CGRect(x: 210, y: 20, width: 60, height: 24))
+            // Draw thin 2px light-blue '>' chevron at x=360 on row 1
+            gc.cgContext.setFillColor(CGColor(srgbRed: 0.35, green: 0.55, blue: 0.85, alpha: 1))
+            gc.cgContext.fill(CGRect(x: 360, y: 78, width: 2, height: 10))
+            gc.flushGraphics(); NSGraphicsContext.restoreGraphicsState()
+            let testImg = NSImage(size: rep.size); testImg.addRepresentation(rep)
+            let pb = OverlayPixelBuffer(nsImage: testImg)!
+
+            let koEdgeFrag = RecognizedTextLine(
+                text: "이용하고 싶을 때",
+                boundingBox: CGRect(x: 40.0 / 600.0, y: 70.0 / 120.0, width: 192.0 / 600.0, height: 24.0 / 120.0),
+                tokens: [
+                    RecognizedTextToken(text: "이용하고", boundingBox: CGRect(x: 40.0 / 600.0, y: 70.0 / 120.0, width: 100.0 / 600.0, height: 24.0 / 120.0)),
+                    RecognizedTextToken(text: "싶을", boundingBox: CGRect(x: 145.0 / 600.0, y: 70.0 / 120.0, width: 55.0 / 600.0, height: 24.0 / 120.0)),
+                    RecognizedTextToken(text: "때", boundingBox: CGRect(x: 214.0 / 600.0, y: 70.0 / 120.0, width: 16.0 / 600.0, height: 24.0 / 120.0)),
+                ]
+            )
+            let refinedKo = OverlayTranslationService.refineFragmentsWithPixels([koEdgeFrag], pixelBuffer: pb)
+            expect(refinedKo.first?.text == "이용하고 싶을 때",
+                   "Bug #36: trailing 1-char Hangul '때' must NOT be stripped as icon blob: '\(refinedKo.first?.text ?? "")'")
+
+            // 3. Horizontal merge must NOT combine light-gray card text with adjacent blue badge pill
+            let cardText = RecognizedTextLine(text: "가족센터", boundingBox: CGRect(x: 40.0 / 600.0, y: 22.0 / 120.0, width: 155.0 / 600.0, height: 20.0 / 120.0))
+            let bluePill = RecognizedTextLine(text: "신청", boundingBox: CGRect(x: 216.0 / 600.0, y: 22.0 / 120.0, width: 48.0 / 600.0, height: 20.0 / 120.0))
+            let pillBlocks = OverlayTranslationService.assembleBlocks(from: [cardText, bluePill], pixelBuffer: pb)
+            expect(pillBlocks.count == 2, "Bug #36: card text and blue badge pill must stay separate blocks, got \(pillBlocks.count)")
+
+            // 4. measureSafeRightEdge stops cleanly before thin 2px light-blue chevron at x=360 (0.60)
+            let safeRight = pb.measureSafeRightEdge(
+                forNormalized: CGRect(x: 40.0 / 600.0, y: 70.0 / 120.0, width: 192.0 / 600.0, height: 24.0 / 120.0),
+                background: OverlayRGBA(r: 0.96, g: 0.96, b: 0.97),
+                limitMaxX: 0.98
+            )
+            expect(safeRight < 358.0 / 600.0, "Bug #36: safeMaxX must stop before thin chevron at 0.60, got \(safeRight)")
+        }
+
+        await runTest("Property [Bug #37]: Short-crop Korean gibberish guard, pure-domain skip, zero brand cascade & 600ms hedged race (<2s SLA)") {
+            let b = CGRect(x: 0.35, y: 0.45, width: 0.25, height: 0.12)
+            // 1. Short 2-line Korean banner misread as "[1.00] 山号O" + "[1.00] AI" must escalate; real 2-line Chinese must NOT
+            let tinyKoHallucination = [
+                RecognizedTextLine(text: "山号O", boundingBox: b, confidence: 1.0),
+                RecognizedTextLine(text: "AI", boundingBox: b, confidence: 1.0),
+            ]
+            expect(OCRService.shouldEscalateToRev3(tinyKoHallucination), "Bug #37: 2-line Korean hallucination '山号O' + 'AI' must escalate to Rev 3")
+            let tinyRealZh = [
+                RecognizedTextLine(text: "项目设置", boundingBox: b, confidence: 1.0),
+                RecognizedTextLine(text: "打开 Settings", boundingBox: b, confidence: 1.0),
+            ]
+            expect(!OCRService.shouldEscalateToRev3(tinyRealZh), "Bug #37: real 2-line Chinese/mixed crop must stay on fast Rev 2")
+
+            // 2. Pure domain names ("ExampleShop.com", "api.demo.io") are skipped directly (never trigger translation waterfall)
+            expect(!OverlayTranslationService.shouldTranslate("ExampleShop.com", targetLanguage: "zh-CN"),
+                   "Bug #37: pure domain name must be skipped")
+            expect(!OverlayTranslationService.shouldTranslate("api.demo.io", targetLanguage: "zh-CN"),
+                   "Bug #37: subdomain must be skipped")
+
+            // 3. Unchanged short brand token in a translated chunk must NOT cascade into gtx / Bing / MyMemory
+            OverlayTranslationService.resetRuntimeCaches()
+            final class HostTracker: @unchecked Sendable {
+                private let lock = NSLock(); private var hosts: [String] = []
+                func add(_ h: String) { lock.withLock { hosts.append(h) } }
+                func all() -> [String] { lock.withLock { hosts } }
+            }
+            let tracker = HostTracker()
+            let brandOut = try await OverlayTranslationService.translateBatch(
+                ["Security alert on new device", "DemoBrand", "Verify your email address"],
+                targetLanguage: "zh-CN",
+                sourcePreference: .autoGoogleFirst
+            ) { req in
+                let host = req.url?.host ?? ""
+                tracker.add(host)
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                if host.contains("clients5.google") {
+                    return (Data("[\"新设备安全提醒\",\"DemoBrand\",\"验证您的电子邮件地址\"]".utf8), resp)
+                }
+                throw URLError(.cannotConnectToHost)
+            }
+            expect(brandOut == ["新设备安全提醒", "DemoBrand", "验证您的电子邮件地址"], "Bug #37: brand chunk result mismatch: \(brandOut)")
+            expect(tracker.all().count == 1, "Bug #37: brand name must NOT cascade to backup providers, saw calls: \(tracker.all())")
+
+            // 4. Speculative 600ms hedge wins fast when primary Google stalls (>2s) -> finishes in <1.1s!
+            OverlayTranslationService.resetRuntimeCaches()
+            let t0 = CFAbsoluteTimeGetCurrent()
+            let hedgedOut = try await OverlayTranslationService.translateBatch(
+                ["Order Summary and Shipping Details"],
+                targetLanguage: "zh-CN",
+                sourcePreference: .autoGoogleFirst
+            ) { req in
+                let host = req.url?.host ?? ""
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                if host.contains("google") {
+                    try await Task.sleep(nanoseconds: 3_000_000_000) // simulate slow 3s proxy
+                    return (Data("[\"订单摘要\"]".utf8), resp)
+                }
+                if host.contains("youdao") {
+                    try await Task.sleep(nanoseconds: 50_000_000)
+                    return (Data("<ul id=\"translateResult\"><li>订单摘要和运输详情</li></ul>".utf8), resp)
+                }
+                throw URLError(.cannotConnectToHost)
+            }
+            let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+            expect(hedgedOut == ["订单摘要和运输详情"] && elapsedMs < 1300,
+                   "Bug #37: 600ms Youdao hedge must beat 3s stalled Google in <1300ms (got \(elapsedMs)ms, out=\(hedgedOut))")
             OverlayTranslationService.resetRuntimeCaches()
         }
 

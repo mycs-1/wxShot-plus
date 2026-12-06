@@ -119,6 +119,9 @@ final class EditWindowController {
     private var emojiPopover: NSPopover?
     private var pickedColorSwatch: NSColor?
     private var inPlaceTranslationTask: Task<Void, Never>?
+    private var prefetchedOCRTask: Task<[RecognizedTextLine], Never>?
+    private var prefetchedOCRRect: CGRect = .null
+    private var prefetchDebounceWork: DispatchWorkItem?
     private var isTranslatingInPlace = false
     private var settingsArmedUntil: Date?
 
@@ -177,6 +180,7 @@ final class EditWindowController {
         updateEditorInteractionState()
         updateHistoryButtons(canUndo: canvas.canUndo, canRedo: canvas.canRedo)
         bringEditorToFront()
+        scheduleSpeculativeOCRPrefetch(delay: 0)
     }
 
     private func showToolbar() {
@@ -247,6 +251,7 @@ final class EditWindowController {
         canvasView?.updateViewportSize(canvasSize); canvasContainerView?.canvasSizeDidChange()
         canvasView?.captureRect = captureRect; canvasView?.captureScreen = screen; canvasView?.needsDisplay = true
         updateCanvasFrame(); updateCaptureActionAvailability(); repositionFloatingChrome()
+        scheduleSpeculativeOCRPrefetch(delay: 0.14)
     }
 
     private func canvasContentSize(for viewport: NSSize) -> NSSize {
@@ -699,6 +704,37 @@ final class EditWindowController {
         }
     }
 
+    private func cancelSpeculativeOCRPrefetch() {
+        prefetchDebounceWork?.cancel(); prefetchDebounceWork = nil
+        prefetchedOCRTask?.cancel(); prefetchedOCRTask = nil
+        prefetchedOCRRect = .null
+    }
+
+    /// Quietly runs OCR during the ~0.4-1.2s while the user moves the cursor from the selection box to the Translate button,
+    /// eliminating OCR wait on click; cancelled & discarded immediately on teardown/resize for zero retained RAM.
+    private func scheduleSpeculativeOCRPrefetch(delay: TimeInterval) {
+        cancelSpeculativeOCRPrefetch()
+        guard !isScrollCaptureBusy, !isCropping, !isTranslatingInPlace,
+              canvasView?.hasVisibleTranslationOverlay != true else { return }
+        let targetRect = captureRect
+        let launch = { [weak self] in
+            guard let self, self.captureRect == targetRect,
+                  !self.isScrollCaptureBusy, !self.isCropping, !self.isTranslatingInPlace,
+                  let baseImage = self.canvasView?.resolveBaseImageForEditing() else { return }
+            self.prefetchedOCRRect = targetRect
+            self.prefetchedOCRTask = Task {
+                await OCRService.recognizeRawFragments(image: baseImage)
+            }
+        }
+        if delay <= 0 {
+            launch()
+        } else {
+            let work = DispatchWorkItem(block: launch)
+            prefetchDebounceWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+        }
+    }
+
     private func performTranslate() {
         guard !isScrollCaptureBusy, !isCropping, let canvasView else { return }
         canvasView.commitActiveTextEditing()
@@ -710,13 +746,26 @@ final class EditWindowController {
             canvasView.isTranslationOverlayVisible = true; toolbars.forEach { $0.setTranslateActive(true) }; return
         }
         guard let baseImage = canvasView.resolveBaseImageForEditing() else { ToastWindow.show(message: L10n.ocrNoText, on: screen); return }
+        let pendingPrefetch = (prefetchedOCRRect == captureRect) ? prefetchedOCRTask : nil
+        prefetchDebounceWork?.cancel(); prefetchDebounceWork = nil
+        prefetchedOCRTask = nil; prefetchedOCRRect = .null
         isTranslatingInPlace = true; toolbars.forEach { $0.setTranslateActive(true) }
         let center = NSPoint(x: selectionRect.midX, y: selectionRect.midY)
         ToastWindow.show(message: L10n.wxTranslating, on: screen, centerAnchor: center, duration: 45)
         inPlaceTranslationTask?.cancel()
         inPlaceTranslationTask = Task { @MainActor [weak self] in
             do {
-                let items = try await OverlayTranslationService.translateOverlay(image: baseImage)
+                let precomputed: [RecognizedTextLine]?
+                if let pendingPrefetch {
+                    precomputed = await withTaskCancellationHandler {
+                        await pendingPrefetch.value
+                    } onCancel: {
+                        pendingPrefetch.cancel()
+                    }
+                } else {
+                    precomputed = nil
+                }
+                let items = try await OverlayTranslationService.translateOverlay(image: baseImage, precomputedFragments: precomputed)
                 guard let self, self.isTranslatingInPlace, !Task.isCancelled else { return }
                 self.isTranslatingInPlace = false; self.inPlaceTranslationTask = nil; ToastWindow.dismiss()
                 guard !items.isEmpty else {
@@ -736,6 +785,7 @@ final class EditWindowController {
     }
 
     private func resetInPlaceTranslation(dismissToast: Bool) {
+        cancelSpeculativeOCRPrefetch()
         inPlaceTranslationTask?.cancel(); inPlaceTranslationTask = nil
         if isTranslatingInPlace && dismissToast { ToastWindow.dismiss() }
         isTranslatingInPlace = false; canvasView?.clearTranslationOverlay()
