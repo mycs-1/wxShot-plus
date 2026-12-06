@@ -745,7 +745,9 @@ final class EditWindowController {
         if !canvasView.translationOverlayItems.isEmpty {
             canvasView.isTranslationOverlayVisible = true; toolbars.forEach { $0.setTranslateActive(true) }; return
         }
-        let deadline = DispatchTime.now() + .milliseconds(1900)
+        // Safety hang-guard ceiling (8s): normal clicks still finish in <1.3s via speculative OCR + 600ms hedge,
+        // while 2-3s fallback recoveries (e.g. Google HTTP 429 -> Bing) are never killed prematurely with -1001.
+        let deadline = DispatchTime.now() + .milliseconds(8000)
         guard let baseImage = canvasView.resolveBaseImageForEditing() else { ToastWindow.show(message: L10n.ocrNoText, on: screen); return }
         let pendingPrefetch = (prefetchedOCRRect == captureRect) ? prefetchedOCRTask : nil
         prefetchDebounceWork?.cancel(); prefetchDebounceWork = nil
@@ -786,7 +788,7 @@ final class EditWindowController {
                 guard let self, self.isTranslatingInPlace, !Task.isCancelled else { return }
                 self.isTranslatingInPlace = false; self.inPlaceTranslationTask = nil
                 self.toolbars.forEach { $0.setTranslateActive(false) }; ToastWindow.dismiss()
-                let reason = error is AsyncDeadline.TimedOut ? URLError(.timedOut).localizedDescription : error.localizedDescription
+                let reason = error is AsyncDeadline.TimedOut ? "网络响应超时，请重试" : error.localizedDescription
                 ToastWindow.show(message: "\(L10n.ocrTranslateFailedPrefix)：\(reason)", on: self.screen, centerAnchor: center, duration: 2.5)
             }
         }

@@ -2446,6 +2446,26 @@ struct OverlayTestRunner {
             expect(brandOut == ["新设备安全提醒", "DemoBrand", "验证您的电子邮件地址"], "Bug #37: brand chunk result mismatch: \(brandOut)")
             expect(tracker.all().count == 1, "Bug #37: brand name must NOT cascade to backup providers, saw calls: \(tracker.all())")
 
+            // 3b. Google HTTP 429 must immediately cool down Google & skip googleGtx
+            OverlayTranslationService.resetRuntimeCaches()
+            let rlHosts = HostTracker()
+            let rlOut = try await OverlayTranslationService.translateBatch(
+                ["Order Summary", "SDK"],
+                targetLanguage: "zh-CN",
+                sourcePreference: .autoGoogleFirst
+            ) { req in
+                let host = req.url?.host ?? ""
+                rlHosts.add(host)
+                if host.contains("google") {
+                    let resp429 = HTTPURLResponse(url: req.url!, statusCode: 429, httpVersion: nil, headerFields: nil)!
+                    return (Data(), resp429)
+                }
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data("<ul id=\"translateResult\"><li>订单摘要</li><li>SDK</li></ul>".utf8), resp)
+            }
+            expect(rlOut == ["订单摘要", "SDK"] && !rlHosts.all().contains(where: { $0.contains("translate.googleapis.com") }),
+                   "Bug #38: HTTP 429 on clients5 must skip googleGtx & ALL-CAPS acronym SDK must not cascade: \(rlHosts.all())")
+
             // 4. Speculative 600ms hedge wins fast when primary Google stalls (>2s) -> finishes in <1.1s!
             OverlayTranslationService.resetRuntimeCaches()
             let t0 = CFAbsoluteTimeGetCurrent()

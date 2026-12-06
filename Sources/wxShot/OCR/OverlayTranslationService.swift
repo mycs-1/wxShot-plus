@@ -982,8 +982,10 @@ enum OverlayTranslationService {
         return words.contains { word in
             let letters = word.filter(\.isLetter)
             return !letters.isEmpty && (word.contains(where: \.isNumber)
+                || (letters.count >= 2 && letters.allSatisfy(\.isUppercase))
                 || (letters.contains(where: \.isLowercase) && letters.dropFirst().contains(where: \.isUppercase))
-                || word.contains("_"))
+                || word.contains("_")
+                || word.contains("."))
         }
     }
 
@@ -1152,8 +1154,9 @@ enum OverlayTranslationService {
                 if error is CancellationError { throw error }
                 if provider == .googleClients5 || provider == .googleGtx {
                     googleFails += 1
-                    if provider == .googleClients5, error is URLError || runtimeState.isGoogleInCooldown() {
-                        // Fast-fail straight to domestic providers on Google network/timeout errors (keeps <2s SLA).
+                    let isRateLimited = error.localizedDescription.contains("HTTP 429")
+                    if isRateLimited || (provider == .googleClients5 && (error is URLError || runtimeState.isGoogleInCooldown())) {
+                        // Fast-fail straight to domestic providers on Google network/timeout/429 errors.
                         skipSecondGoogle = true
                         runtimeState.markGoogleUnavailable()
                     } else if googleFails >= 2 {
