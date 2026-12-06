@@ -32,8 +32,11 @@ enum OCRService {
     static let warmCacheArg = "--warm-ocr-cache"
     static var workerExecutableURL: URL?
 
-    // Revision 2 fast path covers all 8 Rev-2 languages (zh-Hans first keeps ANE fast);
-    // Rev-3-only scripts (Korean, Russian, Thai, Arabic, Vietnamese, etc.) auto-fallback to a one-shot Rev 3 worker.
+    private static let rev3Languages = [
+        "zh-Hans", "zh-Hant", "en-US", "ko-KR", "ja-JP",
+        "fr-FR", "de-DE", "es-ES", "it-IT", "pt-BR",
+        "ru-RU", "ar-SA", "th-TH", "vi-VT",
+    ]
     private static let preferredLanguages = ["zh-Hans", "zh-Hant", "en-US", "fr-FR", "de-DE", "es-ES", "it-IT", "pt-BR"]
     private static let overlayLanguages = ["zh-Hans", "en-US", "fr-FR", "de-DE", "es-ES", "it-IT", "pt-BR"]
     private static let ocrQueue = DispatchQueue(label: "wxshot.ocr.serial", qos: .userInitiated)
@@ -119,10 +122,10 @@ enum OCRService {
         }
     }
 
-    /// Compact multi-script bucket-coverage image (short + medium + long lines) so macOS caches
-    /// all common Vision Rev 3 CPU sequence-width buckets in one shot (~0.2-0.6s forever after).
+    /// Compact multi-script, multi-font-size bucket-coverage image (11pt body + 18pt heading + 26pt H1 across short/medium/long lines)
+    /// so macOS caches all common Vision Rev 3 CPU sequence-width buckets once (~0.2-0.7s forever after).
     static func makeRev3WarmupImage() -> CGImage? {
-        let w = 1400, h = 420
+        let w = 1600, h = 640
         guard let rep = NSBitmapImageRep(
             bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
             bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
@@ -134,19 +137,22 @@ enum OCRService {
         NSGraphicsContext.current = gc
         gc.cgContext.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
         gc.cgContext.fill(CGRect(x: 0, y: 0, width: w / 2, height: h / 2))
-        let attrs: [NSAttributedString.Key: Any] = [
-            .font: NSFont.systemFont(ofSize: 12),
-            .foregroundColor: NSColor.black,
+        let rows: [(CGFloat, CGFloat, String)] = [
+            (26, 270, "가족관계교육이 궁금하거나 가족센터서비스를 이용하고 싶을 때"),
+            (18, 232, "프로젝트 설정 Settings & Permissions 자주 찾는 서비스 확인합니다"),
+            (12, 200, "한글   안내   한국어 테스트   자주 찾는 서비스 및 민원 신청 안내입니다   대한민국 공식 전자정부 누리집에서 다양한 행정서비스를 편리하게 이용할 수 있습니다."),
+            (12, 168, "Hi   Hello World   项目设置 Order Summary and Shipping Details for your package delivery today"),
+            (12, 136, "注文履歴と配送状況の確認 カスタマーサービスへのお問い合わせ Bestellübersicht Résumé de commande"),
+            (12, 104, "مرحب   ملخص الطلب وتفاصيل الشحن والتسليم المتوقع غدا بعد الظهر في جميع المناطق"),
+            (12, 72, "สวัสดี   สรุปคำสั่งซื้อและรายละเอียดการจัดส่งคาดว่าจะถึงวันพรุ่งนี้"),
+            (12, 40, "Привет   Сводка заказа и детали доставки в реальном времени Tóm tắt đơn hàng"),
         ]
-        let lines = [
-            "한글   한국어 테스트   자주 찾는 서비스 및 민원 신청 안내입니다   대한민국 공식 전자정부 누리집에서 다양한 행정서비스를 편리하게 이용할 수 있습니다",
-            "Hi   Hello World   Order Summary and Shipping Details for your package delivery",
-            "مرحب   ملخص الطلب وتفاصيل الشحن والتسليم المتوقع غدا بعد الظهر في جميع المناطق",
-            "สวัสดี   สรุปคำสั่งซื้อและรายละเอียดการจัดส่งคาดว่าจะถึงวันพรุ่งนี้",
-            "Привет   Сводка заказа и детали доставки в реальном времени",
-        ]
-        for (i, line) in lines.enumerated() {
-            (line as NSString).draw(at: NSPoint(x: 16, y: CGFloat(h / 2 - 32 - i * 34)), withAttributes: attrs)
+        for (size, y, line) in rows {
+            let attrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: size),
+                .foregroundColor: NSColor.black,
+            ]
+            (line as NSString).draw(at: NSPoint(x: 16, y: y), withAttributes: attrs)
         }
         gc.flushGraphics()
         NSGraphicsContext.restoreGraphicsState()
@@ -170,6 +176,7 @@ enum OCRService {
         req.recognitionLevel = .accurate
         req.usesLanguageCorrection = true
         req.automaticallyDetectsLanguage = true
+        req.recognitionLanguages = rev3Languages
         applyCPUComputeDevice(req)
         return req
     }
@@ -190,7 +197,7 @@ enum OCRService {
                 if !isPrewarm { break }
                 let ok: Bool = autoreleasepool {
                     guard let cg = makePrewarmCGImage() else { return false }
-                    return performDirect(cgImage: cg, languages: overlayLanguages, mergeRows: false) != nil
+                    return recognizeRev3InWorker(cgImage: cg, mergeRows: false).status == 0
                 }
                 if !OCRWorkerWire.writeResponse(fd: outFD, status: ok ? 0 : 1, lines: []) { break }
                 continue
@@ -210,12 +217,11 @@ enum OCRService {
                 guard let cg = makeCGImage(rgbaData: pixels, width: Int(header.width), height: Int(header.height)) else {
                     return (1, [])
                 }
-                return useRev3
-                    ? recognizeRev3InWorker(cgImage: cg, mergeRows: mergeRows)
-                    : recognizeInWorker(cgImage: cg, mergeRows: mergeRows)
+                // Unified single-stage Apple Vision Rev 3 CPU handles all 33 languages cleanly without E5RT Code 13
+                // or Rev 2's high-confidence Chinese gibberish hallucinations on crisp 2x Retina Korean text.
+                return recognizeRev3InWorker(cgImage: cg, mergeRows: mergeRows)
             }
             if !OCRWorkerWire.writeResponse(fd: outFD, status: result.status, lines: result.lines) { break }
-            // Exit immediately after Rev 3 (one-shot isolation) or any Vision/E5RT error.
             if useRev3 || result.status != 0 { break }
         }
     }
@@ -373,17 +379,29 @@ enum OCRService {
         }
     }
 
-    static func rasterizeSRGBRGBA(_ cg: CGImage) -> (width: Int, height: Int, data: Data)? {
-        let w = cg.width, h = cg.height
+    /// Rasterizes a CGImage to sRGB RGBA for OCR only (screenshots & exports remain 100% lossless full Retina).
+    /// Caps longest side to `maxSide` (default 1800px) so 2x/3x Retina captures stay fast (~0.3-0.7s) while keeping normalized coords exact.
+    static func rasterizeSRGBRGBA(_ cg: CGImage, maxSide: Int = 1800) -> (width: Int, height: Int, data: Data)? {
+        let srcW = cg.width, srcH = cg.height
+        guard srcW > 0, srcH > 0, srcW <= 16_384, srcH <= 16_384 else { return nil }
+        let longest = max(srcW, srcH)
+        let w: Int, h: Int
+        if maxSide > 0 && longest > maxSide {
+            let scale = Double(maxSide) / Double(longest)
+            w = max(1, Int((Double(srcW) * scale).rounded()))
+            h = max(1, Int((Double(srcH) * scale).rounded()))
+        } else {
+            w = srcW; h = srcH
+        }
         let byteCount = w * h * 4
-        guard w > 0, h > 0, w <= 16_384, h <= 16_384, byteCount > 0, byteCount <= 128 * 1024 * 1024,
+        guard byteCount > 0, byteCount <= 128 * 1024 * 1024,
               let cs = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
         var data = Data(count: byteCount)
         let ok = data.withUnsafeMutableBytes { buf -> Bool in
             guard let base = buf.baseAddress,
                   let ctx = CGContext(data: base, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4,
                                       space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
-            ctx.interpolationQuality = .none
+            ctx.interpolationQuality = (w == srcW && h == srcH) ? .none : .high
             ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
             return true
         }
@@ -421,29 +439,10 @@ enum OCRService {
                     await withCheckedContinuation { cont in
                         ocrQueue.async {
                             defer { supervisor.endRealRequest() }
-                            var lines = supervisor.recognize(
+                            let lines = supervisor.recognize(
                                 executableURL: exe, width: raw.width, height: raw.height,
                                 rgbaData: raw.data, mergeRows: mergeRows, cancelToken: token
                             ) ?? RecognitionWork().recognize(cgImage: cg, mergeRows: mergeRows)
-                            // Stage 2: Escalate to isolated one-shot Apple Vision Rev 3 (CPU compute device — immune to E5RT Code 13,
-                            // 33 languages at native accuracy, ~0.2-0.6s once OS cache is warmed, exits immediately for 0 MB retained RAM)
-                            // whenever fast Rev 2 returns empty, low-confidence gibberish, missed >75% of ink rows, or accent-stripped Vietnamese.
-                            let underDetected = hasSignificantUncoveredInk(lines: lines, rgbaData: raw.data, width: raw.width, height: raw.height)
-                            let vietStripped = !underDetected && needsVietnameseDiacriticsPass(lines)
-                            let escalate = (shouldEscalateToRev3(lines) || underDetected)
-                                && hasVisibleInkContrast(rgbaData: raw.data, width: raw.width, height: raw.height)
-                            if (escalate || vietStripped) && !token.isCancelled {
-                                if let rev3 = supervisor.recognizeOneShotRev3(
-                                    executableURL: exe, width: raw.width, height: raw.height,
-                                    rgbaData: raw.data, mergeRows: mergeRows, cancelToken: token
-                                ), !rev3.isEmpty {
-                                    let rev2Avg = lines.isEmpty ? Float(0) : lines.reduce(Float(0)) { $0 + $1.confidence } / Float(lines.count)
-                                    let rev3Avg = rev3.reduce(Float(0)) { $0 + $1.confidence } / Float(rev3.count)
-                                    if lines.isEmpty || vietStripped || underDetected || rev3Avg >= rev2Avg || rev3.count > lines.count {
-                                        lines = rev3
-                                    }
-                                }
-                            }
                             cont.resume(returning: lines)
                         }
                     }

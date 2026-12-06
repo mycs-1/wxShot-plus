@@ -2133,7 +2133,7 @@ struct OverlayTestRunner {
                 }
             }
             let warmCG = OCRService.makeRev3WarmupImage()
-            expect(warmCG != nil && warmCG!.width == 1400 && warmCG!.height == 420, "Bug #32: multi-script warmup bucket image must build cleanly")
+            expect(warmCG != nil && warmCG!.width == 1600 && warmCG!.height == 640, "Bug #32: multi-script warmup bucket image must build cleanly")
             let korFrag = RecognizedTextLine(
                 text: "자주 찾는 서비스",
                 boundingBox: CGRect(x: 0.1, y: 0.88, width: 0.144, height: 0.04),
@@ -2282,6 +2282,44 @@ struct OverlayTestRunner {
             expect(hits.val == 2, "Bug #34: idle purge must clear phrase cache so memory is released (hits=\(hits.val))")
             OverlayPanelPool.shared.evictAll()
             expect(OverlayPanelPool.shared.pooledCount == 0, "Bug #34: OverlayPanelPool.evictAll must release all pooled fullscreen panels")
+            OverlayTranslationService.resetRuntimeCaches()
+        }
+
+        await runTest("Property [Bug #35]: Unified Rev3 CPU language priority, 1800px OCR cap & Youdao <=600B micro-batching prevent HTTP 413") {
+            // 1. Rev 3 CPU request includes explicit zh-Hans/en-US/ko-KR priority so mixed ZH+EN & crisp Retina Korean never mis-route
+            let req = OCRService.makeRev3CPURequest()
+            expect(req.recognitionLanguages.contains("zh-Hans") && req.recognitionLanguages.contains("ko-KR") && req.recognitionLanguages.contains("en-US"),
+                   "Bug #35: Rev 3 CPU must include zh-Hans/en-US/ko-KR language priority: \(req.recognitionLanguages)")
+
+            // 2. OCR rasterizer caps 3000x1500 Retina images to 1800x900 (preserving exact 2:1 aspect ratio)
+            let bigRep = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: 3000, pixelsHigh: 1500, bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0)!
+            if let bigCG = bigRep.cgImage, let scaled = OCRService.rasterizeSRGBRGBA(bigCG) {
+                expect(scaled.width == 1800 && scaled.height == 900, "Bug #35: OCR 1800px cap mismatch: \(scaled.width)x\(scaled.height)")
+            } else {
+                expect(false, "Bug #35: rasterizeSRGBRGBA failed on 3000x1500 image")
+            }
+
+            // 3. Long Korean paragraphs split into <=600-UTF8-byte Youdao POSTs (never exceeding ~2.4KB URL-encoded HTTP 413 limit)
+            OverlayTranslationService.resetRuntimeCaches()
+            let longKorean = (0..<12).map { i in "가족관계교육의 의미와 가족관계 의사소통 교육 및 전국 가족센터 서비스를 확인할 수 있습니다 \(i)" }
+            final class BodyStats: @unchecked Sendable {
+                private let lock = NSLock(); private var maxBody = 0; private var calls = 0
+                func record(_ len: Int) { lock.withLock { maxBody = max(maxBody, len); calls += 1 } }
+                func read() -> (Int, Int) { lock.withLock { (calls, maxBody) } }
+            }
+            let stats = BodyStats()
+            let out = try await OverlayTranslationService.translateViaYoudaoMobile(longKorean, targetLanguage: "zh-CN") { req in
+                let body = req.httpBody ?? Data()
+                stats.record(body.count)
+                let decoded = String(data: body, encoding: .utf8)?.removingPercentEncoding ?? ""
+                let inputLineCount = decoded.components(separatedBy: "\n").count
+                let lis = (0..<inputLineCount).map { "<li>中文译文\($0)</li>" }.joined()
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data("<ul id=\"translateResult\">\(lis)</ul>".utf8), resp)
+            }
+            let (calls, maxBody) = stats.read()
+            expect(out.count == 12 && calls >= 2 && maxBody < 2400,
+                   "Bug #35: Youdao must split long Korean payloads below 413 threshold (calls=\(calls), maxBody=\(maxBody)B)")
             OverlayTranslationService.resetRuntimeCaches()
         }
 

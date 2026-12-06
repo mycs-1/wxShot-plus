@@ -859,7 +859,8 @@ enum OverlayTranslationService {
             } else { missIndices.append(idx); missTexts.append(t) }
         }
         if !missTexts.isEmpty {
-            let chunks = chunkTexts(missTexts, maxItems: 18, maxUTF8Bytes: 3000)
+            // Keep chunks compact (<=8 items / <=1200 UTF-8 bytes) and run in parallel so Google clients5 & Youdao never hit payload caps or timeouts.
+            let chunks = chunkTexts(missTexts, maxItems: 8, maxUTF8Bytes: 1200)
             let translatedMisses: [String] = try await withThrowingTaskGroup(of: (Int, [String]).self) { group in
                 for (i, chunk) in chunks.enumerated() {
                     group.addTask { (i, try await translateChunkWithFallback(chunk, targetLanguage: targetLanguage, sourcePreference: sourcePreference, transport: transport)) }
@@ -1021,7 +1022,7 @@ enum OverlayTranslationService {
     static func translateViaGoogleClients5(_ texts: [String], targetLanguage: String, transport: @escaping HTTPTransport) async throws -> [String] {
         var c = URLComponents(string: "https://clients5.google.com/translate_a/t")!
         c.queryItems = [URLQueryItem(name: "client", value: "dict-chrome-ex"), URLQueryItem(name: "sl", value: "auto"), URLQueryItem(name: "tl", value: targetLanguage)]
-        var req = URLRequest(url: c.url!, timeoutInterval: 1.6)
+        var req = URLRequest(url: c.url!, timeoutInterval: 2.2)
         req.httpMethod = "POST"; req.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.httpBody = formEncodedPairs(texts.map { ("q", $0) }).data(using: .utf8)
@@ -1050,7 +1051,7 @@ enum OverlayTranslationService {
             var c = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
             c.queryItems = [URLQueryItem(name: "client", value: "gtx"), URLQueryItem(name: "sl", value: "auto"),
                             URLQueryItem(name: "tl", value: targetLanguage), URLQueryItem(name: "dt", value: "t"), URLQueryItem(name: "q", value: text)]
-            var req = URLRequest(url: c.url!, timeoutInterval: 1.6)
+            var req = URLRequest(url: c.url!, timeoutInterval: 2.2)
             req.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
             let (data, resp) = try await transport(req); try validateHTTPResponse(resp)
             guard let parsed = parseGtxResponse(data) else { throw OverlayTranslationError.allProvidersFailed("gtx invalid JSON") }
@@ -1095,9 +1096,8 @@ enum OverlayTranslationService {
             throw OverlayTranslationError.allProvidersFailed("bingCN failed")
         }
 
-        // Bing's backend translates sentences serially within one POST (~250ms/line), so splitting >3 lines into
-        // concurrent 3-line HTTP/2 micro-batches cuts multi-line latency roughly in half AND keeps fallback parallel.
-        let microBatches = texts.count > 3 ? chunkTexts(texts, maxItems: 3, maxUTF8Bytes: 750) : [texts]
+        // Split >5 lines into concurrent micro-batches to balance HTTP/2 parallelism without tripping Bing's per-IP throttle.
+        let microBatches = texts.count > 5 ? chunkTexts(texts, maxItems: 5, maxUTF8Bytes: 900) : [texts]
         if microBatches.count == 1 {
             return try await runBatch(microBatches[0], tryJoined: true, parallel: true, single: translateSinglePayload)
         }
@@ -1235,20 +1235,35 @@ enum OverlayTranslationService {
                 }
                 return parsed
             }
-            if typeOrder.count == 1, let onlyDir = typeOrder.first {
-                flatTranslated = try await runBatch(flatToTranslate, tryJoined: true, parallel: true) { text in
-                    try await sendOne(text, dir: onlyDir)
+            @Sendable
+            func runYoudaoDirectionBatch(_ sub: [String], dir: String) async throws -> [String] {
+                // Keep each Youdao POST <= 6 items / 600 UTF-8 bytes (~1800 URL-encoded bytes) to prevent HTTP 413 on long CJK/Korean paragraphs.
+                let batches = chunkTexts(sub, maxItems: 6, maxUTF8Bytes: 600)
+                if batches.count == 1 {
+                    return try await runBatch(batches[0], tryJoined: true, parallel: true) { text in
+                        try await sendOne(text, dir: dir)
+                    }
                 }
+                return try await withThrowingTaskGroup(of: (Int, [String]).self) { g in
+                    for (bi, b) in batches.enumerated() {
+                        g.addTask {
+                            (bi, try await runBatch(b, tryJoined: true, parallel: true) { text in try await sendOne(text, dir: dir) })
+                        }
+                    }
+                    var ordered = Array(repeating: [String](), count: batches.count)
+                    for try await (bi, res) in g { ordered[bi] = res }
+                    return ordered.flatMap { $0 }
+                }
+            }
+            if typeOrder.count == 1, let onlyDir = typeOrder.first {
+                flatTranslated = try await runYoudaoDirectionBatch(flatToTranslate, dir: onlyDir)
             } else {
                 flatTranslated = try await withThrowingTaskGroup(of: ([Int], [String]).self) { group in
                     for dir in typeOrder {
                         let idxs = groupedIndices[dir] ?? []
                         let sub = idxs.map { flatToTranslate[$0] }
                         group.addTask {
-                            let res = try await runBatch(sub, tryJoined: true, parallel: true) { text in
-                                try await sendOne(text, dir: dir)
-                            }
-                            return (idxs, res)
+                            (idxs, try await runYoudaoDirectionBatch(sub, dir: dir))
                         }
                     }
                     var merged = Array(repeating: "", count: flatToTranslate.count)
