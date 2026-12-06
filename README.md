@@ -22,8 +22,8 @@ A lightweight (~1.1 MB), pure-AppKit macOS screenshot & in-place image translati
 - **原位截图翻译（In-Place Overlay Translation）**：新增 [OverlayTranslationService.swift](Sources/wxShot/OCR/OverlayTranslationService.swift) 与 [OverlayTranslationRenderer.swift](Sources/wxShot/OCR/OverlayTranslationRenderer.swift)，点击翻译后直接在原截图画面上覆盖译文（非独立侧栏文本对比），自动采样原图背景色与墨迹前景色、统一同行字号与正文色阶（满足 WCAG 对比度）、按像素级安全留白展开译文不遮挡右侧文字。
 - **多引擎极速翻译与自动备援**：内置**有道**、**微软必应**、**谷歌**（clients5 / gtx）及 MyMemory 多通道备援，支持在设置页切换优先翻译源；所有外语统一译向中文，自动无损保护中英混排中已有中文片段，纯内存短语缓存、零磁盘残留。
 - **通用 UI 图标保护与像素墨团切割**：基于 `Unicode.GeneralCategory` 与与分辨率无关的像素列投影算法，自动按行高比例拆分独立控件并剥离首尾 UI 图标墨团（滑块、盾牌、操作栏、下拉箭头、进度环等），避免误将图标识别成文字并抹掉原图图标。
-- **独立隔离自愈 OCR 子进程（`--ocr-worker`）**：在同一二进制内新增纯内存匿名管道通信的短生命周期 OCR 子进程（45 秒空闲自动退出释放内存、120 秒寿命上限、触发截图时后台预热），遇到 macOS 27 `aneuserd` 模型缓存回收引发的 `E5RT Error Code: 13` 时自动销毁并重建子进程重试，彻底根治常驻软件“第一次能用、静置后第二次永久未识别到文字”的问题。
-- **属性测试与端到端回归测试套件**：新增 [Tests/OverlayTranslationTests/OverlayTranslationTests.swift](Tests/OverlayTranslationTests/OverlayTranslationTests.swift) 与 [scripts/run_overlay_tests.sh](scripts/run_overlay_tests.sh)，覆盖 42 项属性测试、不变量验证与真实 `--ocr-worker` 子进程端到端测试。
+- **独立隔离自愈 OCR 子进程（`--ocr-worker`）**：在同一二进制内新增纯内存匿名管道通信的短生命周期 OCR 子进程（20 秒空闲自动退出释放内存、90 秒寿命上限、触发截图时后台预热），遇到 macOS 27 `aneuserd` 模型缓存回收引发的 `E5RT Error Code: 13` 时自动销毁并重建子进程重试；主路径采用 Apple Vision Rev 2 毫秒级覆盖中/英/日/德/法/西/意/葡，韩/俄/泰/阿/越自动升级至 **Apple Vision Rev 3 CPU 模式**（纯苹果原生 33 语种、零第三方依赖、安装后首启静默编译系统缓存一次即长期保持 ~0.2–0.6 秒高精度识别）。
+- **属性测试与端到端回归测试套件**：新增 [Tests/OverlayTranslationTests/OverlayTranslationTests.swift](Tests/OverlayTranslationTests/OverlayTranslationTests.swift) 与 [scripts/run_overlay_tests.sh](scripts/run_overlay_tests.sh)，覆盖 47 项属性测试、不变量验证与真实 `--ocr-worker` 子进程端到端测试。
 
 ---
 
@@ -56,6 +56,7 @@ A lightweight (~1.1 MB), pure-AppKit macOS screenshot & in-place image translati
    ```
 3. 首次打开后前往 **系统设置 → 隐私与安全性 → 录屏与系统录音** 允许 `wxShot+`（如列表中尚未出现，点左下角 `+` 添加 `/Applications/wxShot+.app`）。
 4. 之后在任意界面按 `⌥A`（可在设置中自定义）即可使用。
+5. 首次打开新版后会在后台低优先级自动完成一次 Apple Vision 多语种系统缓存预热（完成后立即退出不占内存），之后韩/俄/泰/阿/越等全部语种均可零依赖离线毫秒级高精度识别。
 
 ## 本地构建与测试 / Build & Test
 

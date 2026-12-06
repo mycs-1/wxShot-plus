@@ -29,6 +29,12 @@ extension Defaults {
         set { defaults.set(newValue, forKey: "onboardingCompleted") }
     }
 
+    /// Build signature stamp recording that macOS's persistent Vision Rev 3 CPU cache has been warmed once.
+    static var rev3CacheWarmedBuild: String {
+        get { defaults.string(forKey: "rev3CacheWarmedBuild") ?? "" }
+        set { defaults.set(newValue, forKey: "rev3CacheWarmedBuild") }
+    }
+
     /// Random id created on first launch; not derived from hardware, account or any file.
     static var installID: String {
         if let id = defaults.string(forKey: "installID") { return id }

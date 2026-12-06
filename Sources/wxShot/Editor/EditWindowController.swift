@@ -71,7 +71,7 @@ final class EditWindowController {
     private var activeTool: EditTool = .none
     var isWindowCapture: Bool = false
 
-    private let preSnapshot: CGImage?
+    private var preSnapshot: CGImage?
     private var overrideBaseImage: NSImage?
     private var overrideBaseImageCropRect: NSRect?
     private var croppedOverrideBaseImage: NSImage?
@@ -712,7 +712,7 @@ final class EditWindowController {
         guard let baseImage = canvasView.resolveBaseImageForEditing() else { ToastWindow.show(message: L10n.ocrNoText, on: screen); return }
         isTranslatingInPlace = true; toolbars.forEach { $0.setTranslateActive(true) }
         let center = NSPoint(x: selectionRect.midX, y: selectionRect.midY)
-        ToastWindow.show(message: L10n.wxTranslating, on: screen, centerAnchor: center, duration: 25)
+        ToastWindow.show(message: L10n.wxTranslating, on: screen, centerAnchor: center, duration: 45)
         inPlaceTranslationTask?.cancel()
         inPlaceTranslationTask = Task { @MainActor [weak self] in
             do {
@@ -757,7 +757,7 @@ final class EditWindowController {
         NSApp.activate(ignoringOtherApps: true)
         Self.sharePickerAnchor = anchor
         let picker = NSSharingServicePicker(items: [finalImage])
-        let del = SharePickerDelegate { [weak anchor] in anchor?.close(); Self.sharePickerAnchor = nil }
+        let del = SharePickerDelegate { [weak anchor] in anchor?.close(); Self.sharePickerAnchor = nil; Self.sharePickerDelegate = nil }
         Self.sharePickerDelegate = del; picker.delegate = del
         if let v = anchor.contentView { picker.show(relativeTo: v.bounds, of: v, preferredEdge: .minY) }
     }
@@ -977,7 +977,11 @@ final class EditWindowController {
         scrollCaptureHintWindow?.dismiss(); scrollCaptureHintWindow = nil
         hostSelectionView?.window?.ignoresMouseEvents = false
         canvasScrollView?.removeFromSuperview(); canvasScrollView = nil
-        canvasView?.discardPotentialConfirmDoubleClick(); canvasView = nil
+        canvasContainerView = nil
+        canvasView?.discardPotentialConfirmDoubleClick()
+        canvasView?.preSnapshot = nil; canvasView?.overrideBaseImage = nil; canvasView?.windowBaseImage = nil
+        canvasView?.clearTranslationOverlay(); canvasView = nil
+        preSnapshot = nil; overrideBaseImage = nil; croppedOverrideBaseImage = nil; windowBaseImage = nil
         selectionChromeOverlay?.removeFromSuperview(); selectionChromeOverlay = nil
         hostSelectionView?.annotationToolActive = false; hostSelectionView?.selectionInteractionEnabled = true; hostSelectionView?.scrollCaptureActive = false
         toolbars.forEach { $0.isHidden = false; $0.removeFromSuperview() }

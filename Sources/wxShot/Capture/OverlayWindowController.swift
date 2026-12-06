@@ -45,8 +45,8 @@ final class OverlayWindowController {
 
     func confirmFromKeyboard() { editController?.confirmFromKeyboard() }
     @discardableResult func pinFromKeyboard() -> Bool { editController?.pinFromKeyboard() ?? false }
-    static func prewarmPresentationSurfaces() { OverlayPanelPool.shared.prewarm(screens: NSScreen.screens) }
-    static func invalidateAndPrewarmPresentationSurfaces() { OverlayPanelPool.shared.invalidateAndPrewarm(screens: NSScreen.screens) }
+    static func prewarmPresentationSurfaces() {}
+    static func invalidateAndPrewarmPresentationSurfaces() { OverlayPanelPool.shared.evictAll() }
     func screenParametersDidChange() { if presentationScheduled, !sessionEnded, editController == nil { cancel() } }
 
     init(postCaptureAction: PostCaptureAction = .edit, onRequestFocusReturn: (() -> Void)? = nil, onComplete: @escaping (NSImage?) -> Void) {
@@ -260,10 +260,15 @@ final class OverlayWindowController {
         chipWindow?.dismiss(); chipWindow = nil
         magnifierLensPanel?.dismiss(); magnifierLensPanel = nil; magnifierLensPanelFormat = .hex
         eventMonitors.forEach(NSEvent.removeMonitor); eventMonitors.removeAll()
+        selectionViewsByDisplayID.values.forEach { $0.backgroundSnapshot = nil }
         windows.forEach { OverlayPanelPool.shared.recycle($0) }
         windows.removeAll(); screenSnapshots.removeAll(); selectionViewsByDisplayID.removeAll()
         expectedSnapshotDisplayIDs.removeAll(); failedSnapshotDisplayIDs.removeAll()
-        snapshotCaptureFinished = false; activeScreen = nil
+        snapshotCaptureFinished = false; activeScreen = nil; editController = nil
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 30) {
+            ScreenSnapshotProvider.shared.invalidateCache()
+            OverlayTranslationService.purgeIdleMemory(maxIdleSeconds: 25)
+        }
     }
 
     private func convertToScreenRect(_ viewRect: NSRect, view: NSView) -> NSRect {

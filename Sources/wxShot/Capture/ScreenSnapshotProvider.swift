@@ -21,6 +21,8 @@ final class ScreenSnapshotProvider: @unchecked Sendable {
 
     private let lock = NSLock()
     private var cachedContent: SCShareableContent?
+    private var cachedAt: CFAbsoluteTime = 0
+    private let cacheTTL: TimeInterval = 30
     private var epoch = 0
     private let permissionCheck: @Sendable () -> Bool
     private let fetchContent: @Sendable () async throws -> SCShareableContent
@@ -36,7 +38,7 @@ final class ScreenSnapshotProvider: @unchecked Sendable {
     }
 
     func invalidateCache() {
-        lock.withLock { epoch += 1; cachedContent = nil }
+        lock.withLock { epoch += 1; cachedContent = nil; cachedAt = 0 }
     }
 
     func prewarm() {
@@ -95,12 +97,16 @@ final class ScreenSnapshotProvider: @unchecked Sendable {
 
     private func content(required: Set<CGDirectDisplayID>, epoch ep: Int) async throws -> SCShareableContent {
         guard permissionCheck() else { throw CancellationError() }
-        if let cached = lock.withLock({ epoch == ep ? cachedContent : nil }),
-           required.isSubset(of: Set(cached.displays.map(\.displayID))) {
+        let now = CFAbsoluteTimeGetCurrent()
+        if let cached = lock.withLock({ () -> SCShareableContent? in
+            guard epoch == ep, let c = cachedContent else { return nil }
+            if now - cachedAt > cacheTTL { cachedContent = nil; cachedAt = 0; return nil }
+            return c
+        }), required.isSubset(of: Set(cached.displays.map(\.displayID))) {
             return cached
         }
         let fresh = try await fetchContent()
-        lock.withLock { if epoch == ep { cachedContent = fresh } }
+        lock.withLock { if epoch == ep { cachedContent = fresh; cachedAt = CFAbsoluteTimeGetCurrent() } }
         return fresh
     }
 

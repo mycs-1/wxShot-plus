@@ -29,6 +29,7 @@ swiftc \
   -framework ScreenCaptureKit \
   -framework Vision \
   -framework VisionKit \
+  -framework CoreML \
   -framework CoreImage \
   -framework CoreText \
   -framework ImageIO \

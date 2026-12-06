@@ -34,8 +34,8 @@ COMMON_FLAGS=(
   -Xlinker -dead_strip -Xlinker -x -Xlinker -S
   -Xlinker -no_function_starts -Xlinker -no_data_in_code_info
   -Xlinker -exported_symbol -Xlinker _main
-  -framework AppKit -framework ScreenCaptureKit -framework Vision
-  -framework CoreImage -framework CoreText -framework ImageIO
+  -framework AppKit -framework ScreenCaptureKit -framework Vision -framework CoreML
+  -framework CoreImage -framework CoreText -framework ImageIO -framework NaturalLanguage
   -framework UniformTypeIdentifiers -framework Carbon
 )
 [ "$MAS" = 1 ] && COMMON_FLAGS+=(-DMAS)

@@ -24,7 +24,9 @@ final class PinWindow: NSPanel {
 
     func dismiss() {
         PinWindowManager.shared.remove(self)
+        contentView = nil
         orderOut(nil)
+        close()
     }
 }
 

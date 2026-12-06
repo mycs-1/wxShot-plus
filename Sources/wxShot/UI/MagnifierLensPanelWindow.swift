@@ -35,7 +35,11 @@ final class MagnifierLensPanelWindow: NSPanel {
         positionNear(NSEvent.mouseLocation)
     }
 
-    func dismiss() { orderOut(nil) }
+    func dismiss() {
+        lensView.clearSnapshot()
+        orderOut(nil)
+        close()
+    }
 
     func update(snapshot: CGImage?, screenFrame: NSRect, mouseLocation: NSPoint, format: Format) {
         guard let snapshot, screenFrame.width > 0, screenFrame.height > 0 else {
@@ -86,6 +90,8 @@ final class MagnifierLensPanelWindow: NSPanel {
         private var pyTop = 0
         private(set) var currentSample: Sample?
         var format: Format = .hex { didSet { needsDisplay = true } }
+
+        func clearSnapshot() { snapshot = nil }
 
         func update(snapshot: CGImage, px: Int, pyTop: Int, sample: Sample, format: Format) {
             self.snapshot = snapshot

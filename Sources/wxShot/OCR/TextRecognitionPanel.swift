@@ -63,10 +63,11 @@ final class TextRecognitionPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 
     override func close() {
-        ocrTask?.cancel()
+        ocrTask?.cancel(); ocrTask = nil
         if let clickMonitor { NSEvent.removeMonitor(clickMonitor); self.clickMonitor = nil }
         if let keyMonitor { NSEvent.removeMonitor(keyMonitor); self.keyMonitor = nil }
         if Self.current === self { Self.current = nil }
+        contentView = nil
         super.close()
     }
 

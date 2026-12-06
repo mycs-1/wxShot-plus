@@ -5,6 +5,10 @@ if CommandLine.arguments.contains(OCRService.workerArg) {
     OCRService.runWorkerMain()
     exit(0)
 }
+if CommandLine.arguments.contains(OCRService.warmCacheArg) {
+    OCRService.runWarmRev3CacheMain()
+    exit(0)
+}
 OCRService.workerExecutableURL = Bundle.main.executableURL ?? URL(fileURLWithPath: CommandLine.arguments[0])
 
 // LSUIElement apps do not get the standard Edit menu automatically, but AppKit

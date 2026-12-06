@@ -13,10 +13,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
            NSRunningApplication.runningApplications(withBundleIdentifier: bid).contains(where: { $0 != .current }) {
             NSApp.terminate(nil); return
         }
-        if AppPermissions.screenRecordingGranted {
-            OverlayWindowController.prewarmPresentationSurfaces()
-            ScreenSnapshotProvider.shared.prewarm()
-        }
+        // Keep idle launch footprint minimal: panels, OCR worker, and network connections spin up lazily on capture.
         SettingsWindowController.shared.onMenuBarToggle = { [weak self] in self?.statusBarController?.setMenuBarVisible($0) }
         statusBarController = StatusBarController(
             onTakeScreenshot: { [weak self] in self?.handleTrigger() },
@@ -30,21 +27,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         WeChatMonitor.shared.start()
         applyHotkeyState()
-        OCRService.prewarm()
-        OverlayTranslationService.prewarmConnection()
+        // One-time silent background warmup per app build so Vision Rev 3 CPU multilingual OCR is cached (~0.3s) before first use.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { OCRService.warmRev3CacheInBackgroundIfNeeded() }
 
         if !Defaults.onboardingCompleted || !AppPermissions.screenRecordingGranted { OnboardingWindowController.shared.show() }
     }
 
     func applicationDidChangeScreenParameters(_ notification: Notification) {
         overlayController?.screenParametersDidChange()
-        guard AppPermissions.screenRecordingGranted else {
-            ScreenSnapshotProvider.shared.invalidateCache()
-            return
-        }
-        let ids = Set(NSScreen.screens.compactMap { $0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID })
-        ScreenSnapshotProvider.shared.invalidateAndPrewarm(displayIDs: ids)
-        OverlayWindowController.invalidateAndPrewarmPresentationSurfaces()
+        ScreenSnapshotProvider.shared.invalidateCache()
+        OverlayPanelPool.shared.evictAll()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {

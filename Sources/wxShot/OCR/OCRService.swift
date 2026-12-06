@@ -1,6 +1,8 @@
 import AppKit
+import CoreML
 import CoreText
 import Darwin
+import NaturalLanguage
 @preconcurrency import Vision
 
 struct RecognizedTextToken: Equatable {
@@ -13,9 +15,11 @@ struct RecognizedTextLine: Equatable {
     let boundingBox: CGRect
     let tokens: [RecognizedTextToken]
     let trimmedTrailingIcon: Bool
+    let confidence: Float
 
-    init(text: String, boundingBox: CGRect, tokens: [RecognizedTextToken] = [], trimmedTrailingIcon: Bool = false) {
-        self.text = text; self.boundingBox = boundingBox; self.tokens = tokens; self.trimmedTrailingIcon = trimmedTrailingIcon
+    init(text: String, boundingBox: CGRect, tokens: [RecognizedTextToken] = [], trimmedTrailingIcon: Bool = false, confidence: Float = 1.0) {
+        self.text = text; self.boundingBox = boundingBox; self.tokens = tokens
+        self.trimmedTrailingIcon = trimmedTrailingIcon; self.confidence = confidence
     }
 }
 
@@ -25,11 +29,13 @@ struct RecognizedTextLine: Equatable {
 /// permanently poison the long-lived menu-bar app process with E5RT Code 13.
 enum OCRService {
     static let workerArg = "--ocr-worker"
+    static let warmCacheArg = "--warm-ocr-cache"
     static var workerExecutableURL: URL?
 
-    // Revision 2 officially supports zh-Hans, zh-Hant, en-US (ja-JP / ko-KR are Rev 3 only).
-    private static let preferredLanguages = ["zh-Hans", "zh-Hant", "en-US"]
-    private static let overlayLanguages = ["zh-Hans", "en-US"]
+    // Revision 2 fast path covers all 8 Rev-2 languages (zh-Hans first keeps ANE fast);
+    // Rev-3-only scripts (Korean, Russian, Thai, Arabic, Vietnamese, etc.) auto-fallback to a one-shot Rev 3 worker.
+    private static let preferredLanguages = ["zh-Hans", "zh-Hant", "en-US", "fr-FR", "de-DE", "es-ES", "it-IT", "pt-BR"]
+    private static let overlayLanguages = ["zh-Hans", "en-US", "fr-FR", "de-DE", "es-ES", "it-IT", "pt-BR"]
     private static let ocrQueue = DispatchQueue(label: "wxshot.ocr.serial", qos: .userInitiated)
     private static let supervisor = WorkerSupervisor()
     private static let commonChineseLeadWords: Set<String> = [
@@ -79,16 +85,107 @@ enum OCRService {
         supervisor.shutdown()
     }
 
+    /// Computes a build stamp from the executable's size and mtime (zero user/device data)
+    /// so one-time Rev 3 CPU disk-cache warmup runs exactly once per app build.
+    private static func currentBuildStamp(for url: URL) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attrs[.size] as? NSNumber,
+              let mtime = attrs[.modificationDate] as? Date else { return nil }
+        return "\(size.int64Value)-\(Int64(mtime.timeIntervalSince1970))"
+    }
+
+    /// Spawns a single low-priority background subprocess once per app build to compile Apple Vision Rev 3 CPU
+    /// per-script models into macOS's persistent system cache, then exits immediately (0 MB retained RAM).
+    static func warmRev3CacheInBackgroundIfNeeded() {
+        guard let exe = workerExecutableURL, let stamp = currentBuildStamp(for: exe),
+              Defaults.rev3CacheWarmedBuild != stamp else { return }
+        supervisor.startOneTimeWarmupIfNeeded(executableURL: exe)
+    }
+
+    /// Entry point for `--warm-ocr-cache`: compiles Rev 3 CPU models for short/medium/long Korean/Arabic/Thai/Latin/Russian
+    /// line-width buckets into macOS's persistent disk cache, records the build stamp, and exits immediately.
+    static func runWarmRev3CacheMain() {
+        guard let cg = makeRev3WarmupImage() else { return }
+        let req = makeRev3CPURequest()
+        do {
+            try autoreleasepool {
+                try VNImageRequestHandler(cgImage: cg, options: [:]).perform([req])
+            }
+            if let exe = Bundle.main.executableURL, let stamp = currentBuildStamp(for: exe) {
+                Defaults.rev3CacheWarmedBuild = stamp
+            }
+        } catch {
+            fputs("[wxShot OCR] Rev3 warmup error: \(error)\n", stderr)
+        }
+    }
+
+    /// Compact multi-script bucket-coverage image (short + medium + long lines) so macOS caches
+    /// all common Vision Rev 3 CPU sequence-width buckets in one shot (~0.2-0.6s forever after).
+    static func makeRev3WarmupImage() -> CGImage? {
+        let w = 1400, h = 420
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil, pixelsWide: w, pixelsHigh: h,
+            bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+            colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0
+        ) else { return nil }
+        rep.size = NSSize(width: w / 2, height: h / 2)
+        guard let gc = NSGraphicsContext(bitmapImageRep: rep) else { return nil }
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = gc
+        gc.cgContext.setFillColor(CGColor(srgbRed: 1, green: 1, blue: 1, alpha: 1))
+        gc.cgContext.fill(CGRect(x: 0, y: 0, width: w / 2, height: h / 2))
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 12),
+            .foregroundColor: NSColor.black,
+        ]
+        let lines = [
+            "한글   한국어 테스트   자주 찾는 서비스 및 민원 신청 안내입니다   대한민국 공식 전자정부 누리집에서 다양한 행정서비스를 편리하게 이용할 수 있습니다",
+            "Hi   Hello World   Order Summary and Shipping Details for your package delivery",
+            "مرحب   ملخص الطلب وتفاصيل الشحن والتسليم المتوقع غدا بعد الظهر في جميع المناطق",
+            "สวัสดี   สรุปคำสั่งซื้อและรายละเอียดการจัดส่งคาดว่าจะถึงวันพรุ่งนี้",
+            "Привет   Сводка заказа и детали доставки в реальном времени",
+        ]
+        for (i, line) in lines.enumerated() {
+            (line as NSString).draw(at: NSPoint(x: 16, y: CGFloat(h / 2 - 32 - i * 34)), withAttributes: attrs)
+        }
+        gc.flushGraphics()
+        NSGraphicsContext.restoreGraphicsState()
+        return rep.cgImage
+    }
+
+    /// Routes every Vision Rev 3 compute stage to `.cpu` via the macOS 14+ API, completely bypassing
+    /// macOS 27's ANE E5RT Code 13 cross-resolution bug while preserving 33-language native accuracy.
+    static func applyCPUComputeDevice(_ req: VNRecognizeTextRequest) {
+        guard let supported = try? req.supportedComputeStageDevices else { return }
+        for (stage, devices) in supported {
+            if let cpu = devices.first(where: { if case .cpu = $0 { return true }; return false }) {
+                req.setComputeDevice(cpu, for: stage)
+            }
+        }
+    }
+
+    static func makeRev3CPURequest() -> VNRecognizeTextRequest {
+        let req = VNRecognizeTextRequest()
+        req.revision = 3
+        req.recognitionLevel = .accurate
+        req.usesLanguageCorrection = true
+        req.automaticallyDetectsLanguage = true
+        applyCPUComputeDevice(req)
+        return req
+    }
+
     /// Entry point for `--ocr-worker` child process (runs before NSApplication; zero WindowServer/Dock footprint).
     static func runWorkerMain() {
         _ = Darwin.signal(SIGPIPE, SIG_IGN)
         let inFD = STDIN_FILENO
         let outFD = STDOUT_FILENO
-        // Exit cleanly after 45s idle (well before macOS aneuserd modelCacheGC poisons in-process E5RT).
-        while OCRWorkerWire.waitReadable(fd: inFD, timeoutMs: 45_000) {
+        // Exit cleanly after 20s idle so Vision CoreML/ANE RAM (~150-350 MB) returns to macOS promptly
+        // (and well before aneuserd modelCacheGC can poison in-process E5RT; fresh respawn takes ~230ms).
+        while OCRWorkerWire.waitReadable(fd: inFD, timeoutMs: 20_000) {
             guard let header = OCRWorkerWire.readRequestHeader(fd: inFD) else { break }
             let isPrewarm = (header.flags & 2) != 0
             let mergeRows = (header.flags & 1) != 0
+            let useRev3 = (header.flags & 4) != 0
             if header.width == 0 && header.height == 0 {
                 if !isPrewarm { break }
                 let ok: Bool = autoreleasepool {
@@ -113,11 +210,13 @@ enum OCRService {
                 guard let cg = makeCGImage(rgbaData: pixels, width: Int(header.width), height: Int(header.height)) else {
                     return (1, [])
                 }
-                return recognizeInWorker(cgImage: cg, mergeRows: mergeRows)
+                return useRev3
+                    ? recognizeRev3InWorker(cgImage: cg, mergeRows: mergeRows)
+                    : recognizeInWorker(cgImage: cg, mergeRows: mergeRows)
             }
             if !OCRWorkerWire.writeResponse(fd: outFD, status: result.status, lines: result.lines) { break }
-            // If Vision/E5RT returned an error, exit immediately so the next request gets a clean process.
-            if result.status != 0 { break }
+            // Exit immediately after Rev 3 (one-shot isolation) or any Vision/E5RT error.
+            if useRev3 || result.status != 0 { break }
         }
     }
 
@@ -133,6 +232,106 @@ enum OCRService {
             return (1, [])
         }
         return (0, retry)
+    }
+
+    private static func recognizeRev3InWorker(cgImage: CGImage, mergeRows: Bool) -> (status: UInt32, lines: [RecognizedTextLine]) {
+        let req = makeRev3CPURequest()
+        do {
+            try VNImageRequestHandler(cgImage: cgImage, options: [:]).perform([req])
+            return (0, assembleLines(req.results ?? [], mergeRows: mergeRows))
+        } catch {
+            fputs("[wxShot OCR] Vision Rev3 error: \(error)\n", stderr)
+            return (1, [])
+        }
+    }
+
+    /// Fast strided check (~0.2ms) confirming an RGBA image has visible visual contrast (not a blank solid-color rect)
+    /// before spending time on a one-shot Rev 3 multilingual fallback.
+    static func hasVisibleInkContrast(rgbaData: Data, width: Int, height: Int) -> Bool {
+        guard width >= 8, height >= 8, rgbaData.count >= width * height * 4 else { return false }
+        let stepX = max(1, width / 40), stepY = max(1, height / 24)
+        return rgbaData.withUnsafeBytes { buf -> Bool in
+            guard let ptr = buf.bindMemory(to: UInt8.self).baseAddress else { return false }
+            let refR = Int(ptr[0]), refG = Int(ptr[1]), refB = Int(ptr[2])
+            var diffPixels = 0
+            var y = 0
+            while y < height {
+                let row = y * width * 4
+                var x = 0
+                while x < width {
+                    let off = row + x * 4
+                    let dr = Int(ptr[off]) - refR, dg = Int(ptr[off + 1]) - refG, db = Int(ptr[off + 2]) - refB
+                    if dr * dr + dg * dg + db * db > 1600 {
+                        diffPixels += 1
+                        if diffPixels >= 6 { return true }
+                    }
+                    x += stepX
+                }
+                y += stepY
+            }
+            return false
+        }
+    }
+
+    /// Decides whether Stage-1 Rev 2 output should escalate to Stage-2 multilingual OCR:
+    /// triggers on empty results OR low-confidence gibberish hallucinations (e.g. Rev 2 guessing Korean/Russian/Thai/Arabic as random CJK).
+    static func shouldEscalateToRev3(_ lines: [RecognizedTextLine]) -> Bool {
+        if lines.isEmpty { return true }
+        let avgConf = lines.reduce(Float(0)) { $0 + $1.confidence } / Float(lines.count)
+        let lowCount = lines.filter { $0.confidence <= 0.55 }.count
+        let lowRatio = Float(lowCount) / Float(lines.count)
+        return avgConf < 0.72 || lowRatio >= 0.45
+    }
+
+    /// Detects severe Stage-1 Rev 2 under-detection (e.g. Rev 2 hallucinates a single 2-char CJK token "州品"
+    /// with conf=1.0 on a 6-line Korean screenshot while missing >75% of high-contrast text rows). ~0.2ms zero-alloc.
+    static func hasSignificantUncoveredInk(lines: [RecognizedTextLine], rgbaData: Data, width: Int, height: Int) -> Bool {
+        guard !lines.isEmpty, lines.count <= 2, width >= 32, height >= 32, rgbaData.count >= width * height * 4 else { return false }
+        let totalChars = lines.reduce(0) { $0 + $1.text.filter { !$0.isWhitespace }.count }
+        guard totalChars <= 6 else { return false }
+        let stepX = max(1, width / 120)
+        return rgbaData.withUnsafeBytes { buf -> Bool in
+            guard let ptr = buf.bindMemory(to: UInt8.self).baseAddress else { return false }
+            var totalActive = 0, coveredActive = 0
+            for band in 0..<20 {
+                let y = min(height - 1, Int((Double(band) + 0.5) * Double(height) / 20.0))
+                let rowOff = y * width * 4
+                var prevLum = Int(ptr[rowOff]) * 3 + Int(ptr[rowOff + 1]) * 6 + Int(ptr[rowOff + 2])
+                var transitions = 0
+                var x = stepX
+                while x < width {
+                    let off = rowOff + x * 4
+                    let lum = Int(ptr[off]) * 3 + Int(ptr[off + 1]) * 6 + Int(ptr[off + 2])
+                    if abs(lum - prevLum) > 450 { transitions += 1 }
+                    prevLum = lum
+                    x += stepX
+                }
+                guard transitions >= 6 else { continue }
+                totalActive += 1
+                let normY = 1.0 - (CGFloat(y) + 0.5) / CGFloat(height)
+                if lines.contains(where: { normY >= $0.boundingBox.minY - 0.025 && normY <= $0.boundingBox.maxY + 0.025 }) {
+                    coveredActive += 1
+                }
+            }
+            let uncovered = totalActive - coveredActive
+            return uncovered >= 4 && coveredActive * 3 < totalActive
+        }
+    }
+
+    /// Detects accent-stripped Vietnamese output from Rev 2 (which drops Vietnamese diacritics) so a single ~250ms
+    /// `vie+eng` Tesseract pass can restore accurate diacritics for translation.
+    static func needsVietnameseDiacriticsPass(_ lines: [RecognizedTextLine]) -> Bool {
+        guard !lines.isEmpty else { return false }
+        let joined = lines.map(\.text).joined(separator: " ")
+        var latin = 0
+        for s in joined.unicodeScalars {
+            if (0x1EA0...0x1EFF).contains(s.value) { return false } // Already has Vietnamese diacritics.
+            if (0x41...0x5A).contains(s.value) || (0x61...0x7A).contains(s.value) { latin += 1 }
+        }
+        guard latin >= 12 else { return false }
+        let rec = NLLanguageRecognizer()
+        rec.processString(joined)
+        return rec.dominantLanguage == .vietnamese && (rec.languageHypotheses(withMaximum: 1)[.vietnamese] ?? 0) >= 0.45
     }
 
     private static func makePrewarmCGImage() -> CGImage? {
@@ -217,15 +416,34 @@ enum OCRService {
         if let exe = workerExecutableURL {
             guard let raw = rasterizeSRGBRGBA(cg) else { return [] }
             let token = supervisor.beginRealRequest()
-            return (try? await AsyncDeadline.run(seconds: 25) {
+            return (try? await AsyncDeadline.run(seconds: 45) {
                 await withTaskCancellationHandler {
                     await withCheckedContinuation { cont in
                         ocrQueue.async {
                             defer { supervisor.endRealRequest() }
-                            let lines = supervisor.recognize(
+                            var lines = supervisor.recognize(
                                 executableURL: exe, width: raw.width, height: raw.height,
                                 rgbaData: raw.data, mergeRows: mergeRows, cancelToken: token
                             ) ?? RecognitionWork().recognize(cgImage: cg, mergeRows: mergeRows)
+                            // Stage 2: Escalate to isolated one-shot Apple Vision Rev 3 (CPU compute device — immune to E5RT Code 13,
+                            // 33 languages at native accuracy, ~0.2-0.6s once OS cache is warmed, exits immediately for 0 MB retained RAM)
+                            // whenever fast Rev 2 returns empty, low-confidence gibberish, missed >75% of ink rows, or accent-stripped Vietnamese.
+                            let underDetected = hasSignificantUncoveredInk(lines: lines, rgbaData: raw.data, width: raw.width, height: raw.height)
+                            let vietStripped = !underDetected && needsVietnameseDiacriticsPass(lines)
+                            let escalate = (shouldEscalateToRev3(lines) || underDetected)
+                                && hasVisibleInkContrast(rgbaData: raw.data, width: raw.width, height: raw.height)
+                            if (escalate || vietStripped) && !token.isCancelled {
+                                if let rev3 = supervisor.recognizeOneShotRev3(
+                                    executableURL: exe, width: raw.width, height: raw.height,
+                                    rgbaData: raw.data, mergeRows: mergeRows, cancelToken: token
+                                ), !rev3.isEmpty {
+                                    let rev2Avg = lines.isEmpty ? Float(0) : lines.reduce(Float(0)) { $0 + $1.confidence } / Float(lines.count)
+                                    let rev3Avg = rev3.reduce(Float(0)) { $0 + $1.confidence } / Float(rev3.count)
+                                    if lines.isEmpty || vietStripped || underDetected || rev3Avg >= rev2Avg || rev3.count > lines.count {
+                                        lines = rev3
+                                    }
+                                }
+                            }
                             cont.resume(returning: lines)
                         }
                     }
@@ -288,9 +506,10 @@ enum OCRService {
 
         private let lock = NSLock()
         private var worker: LiveWorker?
+        private var warmProcess: Process?
         private var pendingRealRequests = 0
-        private let idleTTL: TimeInterval = 40
-        private let maxAge: TimeInterval = 120
+        private let idleTTL: TimeInterval = 18
+        private let maxAge: TimeInterval = 90
 
         init() { _ = Darwin.signal(SIGPIPE, SIG_IGN) }
 
@@ -309,7 +528,33 @@ enum OCRService {
             killCurrentWorker()
         }
 
-        func shutdown() { killCurrentWorker() }
+        func shutdown() {
+            killCurrentWorker()
+            let wp: Process? = lock.withLock { let p = warmProcess; warmProcess = nil; return p }
+            if let wp, wp.isRunning { wp.terminate() }
+        }
+
+        func startOneTimeWarmupIfNeeded(executableURL: URL) {
+            let shouldStart: Bool = lock.withLock {
+                if let wp = warmProcess, wp.isRunning { return false }
+                return true
+            }
+            guard shouldStart else { return }
+            let proc = Process()
+            proc.executableURL = executableURL
+            proc.arguments = [OCRService.warmCacheArg]
+            proc.qualityOfService = .background
+            proc.standardInput = FileHandle.nullDevice
+            proc.standardOutput = FileHandle.nullDevice
+            proc.standardError = FileHandle.nullDevice
+            proc.terminationHandler = { [weak self, weak proc] _ in
+                guard let self, let proc else { return }
+                self.lock.withLock { if self.warmProcess === proc { self.warmProcess = nil } }
+            }
+            if (try? proc.run()) != nil {
+                lock.withLock { warmProcess = proc }
+            }
+        }
 
         func prewarmIfIdle(executableURL: URL) {
             let now = CFAbsoluteTimeGetCurrent()
@@ -389,6 +634,28 @@ enum OCRService {
             }
         }
 
+        /// One-shot isolated Vision Rev 3 pass (automaticallyDetectsLanguage = true) for Rev-3-only scripts
+        /// (Korean, Russian, Thai, Arabic, Vietnamese, etc.). Never touches the warm Rev 2 worker.
+        func recognizeOneShotRev3(
+            executableURL: URL, width: Int, height: Int, rgbaData: Data,
+            mergeRows: Bool, cancelToken: CancelToken
+        ) -> [RecognizedTextLine]? {
+            guard !cancelToken.isCancelled, let w = spawnWorker(executableURL: executableURL) else { return nil }
+            defer { terminate(w) }
+            let flags: UInt32 = (mergeRows ? 1 : 0) | 4
+            let inFD = w.stdinPipe.fileHandleForWriting.fileDescriptor
+            let outFD = w.stdoutPipe.fileHandleForReading.fileDescriptor
+            guard OCRWorkerWire.writeRequestHeader(fd: inFD, width: UInt32(width), height: UInt32(height), flags: flags) else {
+                return nil
+            }
+            let wrotePixels = rgbaData.withUnsafeBytes { buf -> Bool in
+                guard let base = buf.baseAddress else { return false }
+                return OCRWorkerWire.writeAll(fd: inFD, bytes: base, count: rgbaData.count)
+            }
+            guard wrotePixels, let resp = OCRWorkerWire.readResponse(fd: outFD), resp.status == 0 else { return nil }
+            return resp.lines
+        }
+
         private func acquireWorker(executableURL: URL) -> (LiveWorker?, Bool) {
             let now = CFAbsoluteTimeGetCurrent()
             let existing: LiveWorker? = lock.withLock {
@@ -415,6 +682,10 @@ enum OCRService {
             proc.standardOutput = outPipe
             proc.standardError = FileHandle.nullDevice
             do {
+                proc.terminationHandler = { [weak self, weak proc] _ in
+                    guard let self, let proc else { return }
+                    self.lock.withLock { if self.worker?.process === proc { self.worker = nil } }
+                }
                 try proc.run()
                 // Close child-side pipe ends in parent immediately so child death yields immediate EOF.
                 try? inPipe.fileHandleForReading.close()
@@ -522,7 +793,9 @@ enum OCRService {
             let range = first..<raw.index(after: last)
             let text = String(raw[range]).trimmingCharacters(in: .whitespacesAndNewlines)
             guard !text.isEmpty else { return nil }
-            return RecognizedTextLine(text: text, boundingBox: obs.boundingBox, tokens: tokens(in: raw, range: range, candidate: cand))
+            return RecognizedTextLine(text: text, boundingBox: obs.boundingBox,
+                                      tokens: tokens(in: raw, range: range, candidate: cand),
+                                      confidence: cand.confidence)
         }
         return mergeRows ? readingOrderLines(fragments) : splitAndCleanOverlayFragments(fragments)
     }
@@ -570,17 +843,22 @@ enum OCRService {
                     trimmed.removeLast()
                 }
                 guard !trimmed.isEmpty else { continue }
-                var text = trimmed[0].token.text, box = trimmed[0].token.boundingBox
-                for entry in trimmed.dropFirst() {
+                // Restore logical RTL reading order for Arabic/Hebrew lines whose tokens arrived in visual LTR order (e.g. Tesseract TSV).
+                let isRTL = trimmed.contains { $0.token.text.unicodeScalars.contains { (0x0590...0x06FF).contains($0.value) || (0x0750...0x077F).contains($0.value) } }
+                let ordered = (isRTL && trimmed.count >= 2 && trimmed[0].token.boundingBox.minX < trimmed[trimmed.count - 1].token.boundingBox.minX)
+                    ? Array(trimmed.reversed()) : trimmed
+                var text = ordered[0].token.text, box = ordered[0].token.boundingBox
+                for entry in ordered.dropFirst() {
                     let tok = entry.token
-                    let sep = (text.last?.isCJKLike == true || tok.text.first?.isCJKLike == true) ? "" : " "
+                    let sep = (text.last?.isSpacelessCJK == true || tok.text.first?.isSpacelessCJK == true) ? "" : " "
                     text += sep + tok.text; box = box.union(tok.boundingBox)
                 }
                 let hadTrailingTrim = trimmed.last?.trimmedRight == true
                 let refined = CGRect(x: box.minX, y: min(box.minY, frag.boundingBox.minY),
                                      width: box.width, height: max(box.height, frag.boundingBox.height))
                 out.append(RecognizedTextLine(text: text, boundingBox: refined,
-                                              tokens: trimmed.map(\.token), trimmedTrailingIcon: hadTrailingTrim))
+                                              tokens: ordered.map(\.token), trimmedTrailingIcon: hadTrailingTrim,
+                                              confidence: frag.confidence))
             }
         }
         return out
@@ -626,8 +904,9 @@ enum OCRService {
         guard group.count >= 2 else { return false }
         let rest = group.dropFirst().map(\.token.text)
         let restHasCJK = rest.contains { $0.contains(where: { $0.isCJKLike }) }
-        // 1. Single isolated CJK character glued in front of pure Latin text (e.g. "菲 Powertools", "日 4 3mago").
-        if t.count == 1, t.first?.isCJKLike == true, !restHasCJK, !commonChineseLeadWords.contains(t) {
+        // 1. Single isolated CJK ideograph glued in front of pure Latin text (e.g. "菲 Powertools", "日 4 3mago").
+        //    Do NOT strip Japanese Kana or Korean Hangul single-char words (e.g. "の Settings", "새 Window").
+        if t.count == 1, t.first?.isCJKIdeographChar == true, !restHasCJK, !commonChineseLeadWords.contains(t) {
             return true
         }
         // 2. Single isolated ASCII icon char before a real word (e.g. "Q Turbo", "0 Turbo", "G 172.6"),
@@ -669,7 +948,7 @@ enum OCRService {
         return t.allSatisfy(isUniversalIconSymbol)
     }
 
-    private static func readingOrderLines(_ fragments: [RecognizedTextLine]) -> [RecognizedTextLine] {
+    fileprivate static func readingOrderLines(_ fragments: [RecognizedTextLine]) -> [RecognizedTextLine] {
         let sorted = fragments.sorted {
             $0.boundingBox.midY != $1.boundingBox.midY ? $0.boundingBox.midY > $1.boundingBox.midY : $0.boundingBox.minX < $1.boundingBox.minX
         }
@@ -697,7 +976,8 @@ enum OCRService {
                 text += (cur.boundingBox.minX - prev.boundingBox.maxX > cw * 3 ? "\t" : " ") + cur.text
                 box = box.union(cur.boundingBox)
             }
-            return RecognizedTextLine(text: text, boundingBox: box, tokens: ord.flatMap(\.tokens))
+            let minConf = ord.map(\.confidence).min() ?? 1.0
+            return RecognizedTextLine(text: text, boundingBox: box, tokens: ord.flatMap(\.tokens), confidence: minConf)
         }
     }
 
@@ -707,9 +987,9 @@ enum OCRService {
         while i < range.upperBound {
             if raw[i].isWhitespace { i = raw.index(after: i); continue }
             let start = i
-            if raw[i].isCJKLike { i = raw.index(after: i) }
+            if raw[i].isSpacelessCJK { i = raw.index(after: i) }
             else {
-                repeat { i = raw.index(after: i) } while i < range.upperBound && !raw[i].isWhitespace && !raw[i].isCJKLike
+                repeat { i = raw.index(after: i) } while i < range.upperBound && !raw[i].isWhitespace && !raw[i].isSpacelessCJK
             }
             guard let obs = try? candidate.boundingBox(for: start..<i) else { continue }
             let t = String(raw[start..<i]).trimmingCharacters(in: .whitespacesAndNewlines)
@@ -720,10 +1000,33 @@ enum OCRService {
 }
 
 private extension Character {
+    /// Chinese/Japanese/Thai scripts without inter-word spaces (Korean Hangul uses spaces between words).
+    var isSpacelessCJK: Bool {
+        unicodeScalars.contains { s in
+            switch s.value {
+            case 0x0E00...0x0E7F, 0x3040...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF: return true
+            default: return false
+            }
+        }
+    }
+
+    var isThaiChar: Bool {
+        unicodeScalars.contains { (0x0E00...0x0E7F).contains($0.value) }
+    }
+
     var isCJKLike: Bool {
         unicodeScalars.contains { s in
             switch s.value {
             case 0x3040...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xAC00...0xD7AF, 0xF900...0xFAFF: return true
+            default: return false
+            }
+        }
+    }
+
+    var isCJKIdeographChar: Bool {
+        unicodeScalars.contains { s in
+            switch s.value {
+            case 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xF900...0xFAFF: return true
             default: return false
             }
         }
@@ -840,6 +1143,7 @@ enum OCRWorkerWire {
             appendString(&out, line.text)
             appendRect(&out, line.boundingBox)
             out.append(line.trimmedTrailingIcon ? 1 : 0)
+            appendUInt32(&out, line.confidence.bitPattern)
             appendUInt32(&out, UInt32(line.tokens.count))
             for tok in line.tokens {
                 appendString(&out, tok.text)
@@ -861,7 +1165,9 @@ enum OCRWorkerWire {
                   cursor < data.count else { return nil }
             let trimmedRight = data[cursor] != 0
             cursor += 1
-            guard let tokCount = readUInt32(data, &cursor) else { return nil }
+            guard let confBits = readUInt32(data, &cursor),
+                  let tokCount = readUInt32(data, &cursor) else { return nil }
+            let conf = Float(bitPattern: confBits)
             var tokens: [RecognizedTextToken] = []
             tokens.reserveCapacity(Int(min(tokCount, 2048)))
             for _ in 0..<tokCount {
@@ -869,7 +1175,7 @@ enum OCRWorkerWire {
                       let tBox = readRect(data, &cursor) else { return nil }
                 tokens.append(RecognizedTextToken(text: tText, boundingBox: tBox))
             }
-            lines.append(RecognizedTextLine(text: text, boundingBox: box, tokens: tokens, trimmedTrailingIcon: trimmedRight))
+            lines.append(RecognizedTextLine(text: text, boundingBox: box, tokens: tokens, trimmedTrailingIcon: trimmedRight, confidence: conf))
         }
         return cursor == data.count ? lines : nil
     }

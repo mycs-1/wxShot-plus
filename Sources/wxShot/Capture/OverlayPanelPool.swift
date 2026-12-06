@@ -5,6 +5,9 @@ final class OverlayPanelPool {
     static let overlaySharingType: NSWindow.SharingType = .readOnly
 
     private var pool: [CGDirectDisplayID: OverlayPanel] = [:]
+    private var idleEvictWorkItem: DispatchWorkItem?
+    static var idleEvictionDelay: TimeInterval = 20
+    var pooledCount: Int { pool.count }
     private init() {}
 
     func prewarm(screens: [NSScreen]) {
@@ -12,15 +15,26 @@ final class OverlayPanelPool {
             guard let id = Self.displayID(for: screen), pool[id] == nil else { continue }
             pool[id] = makePanel(for: screen)
         }
+        scheduleIdleEviction()
+    }
+
+    func evictAll() {
+        idleEvictWorkItem?.cancel(); idleEvictWorkItem = nil
+        pool.values.forEach {
+            $0.orderOut(nil)
+            $0.contentView = nil
+            $0.close()
+        }
+        pool.removeAll(keepingCapacity: false)
     }
 
     func invalidateAndPrewarm(screens: [NSScreen]) {
-        pool.values.forEach { $0.orderOut(nil); $0.close() }
-        pool.removeAll()
+        evictAll()
         prewarm(screens: screens)
     }
 
     func lease(for screen: NSScreen) -> OverlayPanel {
+        idleEvictWorkItem?.cancel(); idleEvictWorkItem = nil
         let id = Self.displayID(for: screen)
         let panel = id.flatMap { pool.removeValue(forKey: $0) } ?? makePanel(for: screen)
         panel.setFrame(screen.frame, display: false)
@@ -45,9 +59,18 @@ final class OverlayPanelPool {
            let id = Self.displayID(for: screen),
            pool[id] == nil {
             pool[id] = panel
+            scheduleIdleEviction()
         } else {
             window.close()
         }
+    }
+
+    private func scheduleIdleEviction() {
+        idleEvictWorkItem?.cancel()
+        guard !pool.isEmpty else { return }
+        let work = DispatchWorkItem { [weak self] in self?.evictAll() }
+        idleEvictWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.idleEvictionDelay, execute: work)
     }
 
     private func makePanel(for screen: NSScreen) -> OverlayPanel {

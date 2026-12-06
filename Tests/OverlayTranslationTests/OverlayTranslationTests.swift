@@ -2031,6 +2031,260 @@ struct OverlayTestRunner {
             OverlayTranslationService.resetRuntimeCaches()
         }
 
+        await runTest("Property [Bug #30]: Multilingual support — Japanese Kanji+Kana, Korean/Russian/Arabic/Thai/EU, per-item fallback & blank-image guard") {
+            // 1. Japanese with heavy Kanji + Kana must ALWAYS translate to Chinese (never mistaken for Chinese)
+            let foreignSamples = [
+                "日本語の設定画面を開く",
+                "新しいスクリーンショットを保存する",
+                "한국어 스크린샷 번역 테스트",
+                "Проверка перевода снимков экрана",
+                "Überprüfung der Systemeinstellungen",
+                "Paramètres de traduction d'écran",
+                "Configuración de traducción",
+                "اختبار ترجمة الشاشة",
+                "ทดสอบการแปลหน้าจอ",
+                "Kiểm tra dịch màn hình tiếng Việt",
+            ]
+            for s in foreignSamples {
+                expect(OverlayTranslationService.shouldTranslate(s, targetLanguage: "zh-CN"),
+                       "Bug #30: foreign text must be selected for Chinese translation: '\(s)'")
+            }
+
+            // 2. 1-char Japanese Kana / Korean Hangul at line start must NOT be stripped as an icon hallucination
+            let jpKeep = OCRService.splitAndCleanOverlayFragments([
+                RecognizedTextLine(
+                    text: "の Settings",
+                    boundingBox: CGRect(x: 0.1, y: 0.5, width: 0.2, height: 0.03),
+                    tokens: [
+                        RecognizedTextToken(text: "の", boundingBox: CGRect(x: 0.1, y: 0.5, width: 0.02, height: 0.03)),
+                        RecognizedTextToken(text: "Settings", boundingBox: CGRect(x: 0.13, y: 0.5, width: 0.15, height: 0.03)),
+                    ]
+                )
+            ])
+            expect(jpKeep.first?.text == "のSettings", "Bug #30: leading Japanese Kana must not be stripped: \(jpKeep)")
+
+            // 3. Per-item multilingual fallback: Youdao translates English, fails German (returns non-Chinese), Devanagari bypasses Youdao -> Google fills ONLY failed/skipped items
+            OverlayTranslationService.resetRuntimeCaches()
+            let mixedOut = try await OverlayTranslationService.translateBatch(
+                ["Order Confirmed", "Guten Morgen Welt", "अनुवाद परीक्षण"],
+                targetLanguage: "zh-CN",
+                sourcePreference: .domesticFirst
+            ) { req in
+                let host = req.url?.host ?? ""
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                if host.contains("youdao") {
+                    let body = String(data: req.httpBody ?? Data(), encoding: .utf8)?.removingPercentEncoding ?? ""
+                    expect(!body.contains("अनुवाद"), "Bug #30: Devanagari should bypass Youdao directly")
+                    if body.contains("Order") {
+                        return (Data("<ul id=\"translateResult\"><li>订单已确认</li></ul>".utf8), resp)
+                    }
+                    // Simulate Youdao returning broken non-Chinese for German
+                    return (Data("<ul id=\"translateResult\"><li>Guten morgan Welt</li></ul>".utf8), resp)
+                }
+                if host.contains("clients5.google") {
+                    let body = String(data: req.httpBody ?? Data(), encoding: .utf8)?.removingPercentEncoding ?? ""
+                    expect(!body.contains("Order Confirmed"), "Bug #30: already-translated English should not be resent to Google")
+                    return (Data("[\"早上好，世界\",\"翻译测试\"]".utf8), resp)
+                }
+                throw URLError(.cannotConnectToHost)
+            }
+            expect(mixedOut == ["订单已确认", "早上好，世界", "翻译测试"],
+                   "Bug #30: per-item multilingual fallback mismatch: \(mixedOut)")
+            OverlayTranslationService.resetRuntimeCaches()
+
+            // 4. Blank solid-color image skips Rev 3 fallback; image with ink triggers contrast check
+            let blank = Data(repeating: 255, count: 80 * 40 * 4)
+            expect(!OCRService.hasVisibleInkContrast(rgbaData: blank, width: 80, height: 40),
+                   "Bug #30: blank solid image must not trigger Rev 3 fallback")
+            var withInk = blank
+            for px in 0..<200 { withInk[px * 4] = 20; withInk[px * 4 + 1] = 20; withInk[px * 4 + 2] = 20 }
+            expect(OCRService.hasVisibleInkContrast(rgbaData: withInk, width: 80, height: 40),
+                   "Bug #30: image with text contrast must allow Rev 3 fallback")
+        }
+
+        await runTest("Property [Bug #31]: Low-confidence Rev 2 gibberish (e.g. Korean/Russian/Arabic) automatically escalates to Rev 3") {
+            let b = CGRect(x: 0.1, y: 0.1, width: 0.3, height: 0.03)
+            // Empty -> escalate
+            expect(OCRService.shouldEscalateToRev3([]), "Bug #31: empty lines must escalate")
+            // Korean misread by Rev 2 (80% low confidence <= 0.55, avg 0.53) -> MUST escalate
+            let koreanGibberish = (0..<10).map { i in
+                RecognizedTextLine(text: "乱码\(i)", boundingBox: b, confidence: i < 8 ? 0.40 : 1.0)
+            }
+            expect(OCRService.shouldEscalateToRev3(koreanGibberish), "Bug #31: low-confidence Rev 2 hallucination must escalate to Rev 3")
+            // Normal crisp Chinese/English screenshot (90% conf=1.0, 10% conf=0.5) -> must NOT escalate (stays ~100ms fast)
+            let crispZhEn = (0..<10).map { i in
+                RecognizedTextLine(text: "Line \(i)", boundingBox: b, confidence: i == 0 ? 0.50 : 1.0)
+            }
+            expect(!OCRService.shouldEscalateToRev3(crispZhEn), "Bug #31: high-confidence Rev 2 result must stay on fast path")
+            // Confidence survives OCRWorkerWire round-trip bit-for-bit
+            let enc = OCRWorkerWire.encodeLines(koreanGibberish)
+            let dec = OCRWorkerWire.decodeLines(enc)
+            expect(dec == koreanGibberish, "Bug #31: confidence field must round-trip through OCRWorkerWire")
+        }
+
+        await runTest("Property [Bug #32]: Vision Rev 3 CPU compute device routing, warmup image & Hangul/RTL/Thai token preservation") {
+            let req = OCRService.makeRev3CPURequest()
+            expect(req.revision == 3 && req.automaticallyDetectsLanguage, "Bug #32: Rev 3 request must enable 33-language auto-detection")
+            if let supported = try? req.supportedComputeStageDevices {
+                for (stage, devs) in supported where devs.contains(where: { if case .cpu = $0 { return true }; return false }) {
+                    let chosen = req.computeDevice(for: stage)
+                    let isCPU: Bool = { if case .cpu = chosen { return true }; return false }()
+                    expect(isCPU, "Bug #32: Rev 3 stage \(stage.rawValue) must route to .cpu to bypass ANE E5RT Code 13")
+                }
+            }
+            let warmCG = OCRService.makeRev3WarmupImage()
+            expect(warmCG != nil && warmCG!.width == 1400 && warmCG!.height == 420, "Bug #32: multi-script warmup bucket image must build cleanly")
+            let korFrag = RecognizedTextLine(
+                text: "자주 찾는 서비스",
+                boundingBox: CGRect(x: 0.1, y: 0.88, width: 0.144, height: 0.04),
+                tokens: [
+                    RecognizedTextToken(text: "자주", boundingBox: CGRect(x: 0.100, y: 0.88, width: 0.036, height: 0.04)),
+                    RecognizedTextToken(text: "찾는", boundingBox: CGRect(x: 0.152, y: 0.88, width: 0.036, height: 0.04)),
+                    RecognizedTextToken(text: "서비스", boundingBox: CGRect(x: 0.196, y: 0.88, width: 0.048, height: 0.04)),
+                ]
+            )
+            let cleaned = OCRService.splitAndCleanOverlayFragments([korFrag])
+            expect(cleaned.first?.text == "자주 찾는 서비스", "Bug #32: Hangul word spaces must survive splitAndCleanOverlayFragments, got '\(cleaned.first?.text ?? "")'")
+            let assembled = OverlayTranslationService.assembleBlocks(from: cleaned)
+            expect(assembled.first?.text == "자주 찾는 서비스", "Bug #32: assembleBlocks must preserve Korean word spaces, got '\(assembled.first?.text ?? "")'")
+        }
+
+        await runTest("Property [Bug #33]: 14-language Youdao routing, Korean under-detection, Arabic RTL, Thai spacing & Google fast-fail") {
+            // 1. All 14 common languages map to explicit Youdao direction types (even after Rev 2 drops European diacritics)
+            let dirChecks: [(String, String)] = [
+                ("Bestellubersicht und Versanddetails", "DE2ZH_CN"),
+                ("Riepilogo ordine e dettagli spedizione", "IT2ZH_CN"),
+                ("Resume de commande et details de livraison", "FR2ZH_CN"),
+                ("Resumen del pedido y detalles de envio", "ES2ZH_CN"),
+                ("Resumo do pedido e detalhes de envio", "PT2ZH_CN"),
+                ("Besteloverzicht en verzendgegevens", "NL2ZH_CN"),
+                ("Ringkasan pesanan dan detail pengiriman", "ID2ZH_CN"),
+                ("Tóm tắt đơn hàng và chi tiết giao hàng", "VI2ZH_CN"),
+                ("ملخص الطلب وتفاصيل الشحن", "AR2ZH_CN"),
+                ("สรุปคำสั่งซื้อและรายละเอียดการจัดส่ง", "TH2ZH_CN"),
+                ("注文履歴と配送状況の確認", "JA2ZH_CN"),
+                ("자주 찾는 서비스 및 민원 신청", "KR2ZH_CN"),
+                ("Сводка заказа и детали доставки", "RU2ZH_CN"),
+                ("Order Summary and Shipping Details", "EN2ZH_CN"),
+            ]
+            for (sample, expected) in dirChecks {
+                let got = OverlayTranslationService.youdaoDirectionType(for: sample, targetLanguage: "zh-CN")
+                expect(got == expected, "Bug #33: youdaoDirectionType('\(sample)') expected \(expected), got \(got)")
+            }
+
+            // 2. Reject Youdao broken inline tag & dictionary fallback strings
+            expect(!OverlayTranslationService.isValidChineseTranslation(source: "Bestellubersicht", translated: "最好的<e:1>视觉和Versanddetails"),
+                   "Bug #33: must reject Youdao '<e:1>' corrupted output")
+            expect(!OverlayTranslationService.isValidChineseTranslation(source: "Riepilogo ordine", translated: "Riepilogo ordine是什么意思"),
+                   "Bug #33: must reject Youdao '...是什么意思' dictionary fallback")
+
+            // 3. Arabic RTL word order preserved for Vision logical RTL & restored if visual LTR
+            let arabicLTR = RecognizedTextLine(
+                text: "الشحن وتفاصيل الطلب ملخص",
+                boundingBox: CGRect(x: 0.10, y: 0.84, width: 0.275, height: 0.055),
+                tokens: [
+                    RecognizedTextToken(text: "الشحن", boundingBox: CGRect(x: 0.10, y: 0.84, width: 0.06, height: 0.055)),
+                    RecognizedTextToken(text: "وتفاصيل", boundingBox: CGRect(x: 0.17, y: 0.84, width: 0.07, height: 0.055)),
+                    RecognizedTextToken(text: "الطلب", boundingBox: CGRect(x: 0.25, y: 0.84, width: 0.06, height: 0.055)),
+                    RecognizedTextToken(text: "ملخص", boundingBox: CGRect(x: 0.32, y: 0.84, width: 0.055, height: 0.055)),
+                ]
+            )
+            let ara = OCRService.splitAndCleanOverlayFragments([arabicLTR])
+            expect(ara.first?.text == "ملخص الطلب وتفاصيل الشحن",
+                   "Bug #33: Arabic RTL word order mismatch: '\(ara.first?.text ?? "")'")
+
+            // 4. Thai spaceless tokens join cleanly without inter-character spaces
+            let thaiFrag = RecognizedTextLine(
+                text: "สรุปคำสั่งซื้อ",
+                boundingBox: CGRect(x: 0.10, y: 0.84, width: 0.104, height: 0.055),
+                tokens: [
+                    RecognizedTextToken(text: "สรุป", boundingBox: CGRect(x: 0.100, y: 0.84, width: 0.024, height: 0.055)),
+                    RecognizedTextToken(text: "คำสั่ง", boundingBox: CGRect(x: 0.130, y: 0.84, width: 0.040, height: 0.055)),
+                    RecognizedTextToken(text: "ซื้อ", boundingBox: CGRect(x: 0.176, y: 0.84, width: 0.028, height: 0.055)),
+                ]
+            )
+            let tha = OCRService.splitAndCleanOverlayFragments([thaiFrag])
+            expect(tha.first?.text == "สรุปคำสั่งซื้อ",
+                   "Bug #33: Thai must join spacelessly, got '\(tha.first?.text ?? "")'")
+
+            // 5. Rev 2 under-detection ("州品" hallucination on multi-row text image) triggers Stage-2 escalation
+            let w = 400, h = 240
+            var rgba = Data(repeating: 255, count: w * h * 4)
+            for rowBand in 0..<10 {
+                let y = 12 + rowBand * 22
+                for x in stride(from: 20, to: 360, by: 8) {
+                    for dy in 0..<6 {
+                        for dx in 0..<4 {
+                            let off = ((y + dy) * w + (x + dx)) * 4
+                            rgba[off] = 15; rgba[off + 1] = 15; rgba[off + 2] = 15
+                        }
+                    }
+                }
+            }
+            let tinyHallucination = [RecognizedTextLine(text: "州品", boundingBox: CGRect(x: 0.05, y: 0.88, width: 0.06, height: 0.05), confidence: 1.0)]
+            expect(OCRService.hasSignificantUncoveredInk(lines: tinyHallucination, rgbaData: rgba, width: w, height: h),
+                   "Bug #33: tiny 2-char hallucination missing >75% of ink rows must escalate to Stage 2")
+            let normalCovered = (0..<6).map { i in
+                RecognizedTextLine(text: "Line number \(i) covered", boundingBox: CGRect(x: 0.05, y: CGFloat(i) * 0.15 + 0.05, width: 0.8, height: 0.08), confidence: 1.0)
+            }
+            expect(!OCRService.hasSignificantUncoveredInk(lines: normalCovered, rgbaData: rgba, width: w, height: h),
+                   "Bug #33: normal multi-line Rev 2 output must NOT escalate")
+
+            // 6. Accent-stripped Vietnamese triggers single-pass vie recovery; accented Vietnamese & English do not
+            expect(OCRService.needsVietnameseDiacriticsPass([RecognizedTextLine(text: "Tom tat don hang va chi tiet giao hang ngay mai", boundingBox: .zero)]),
+                   "Bug #33: accent-stripped Vietnamese must trigger vie recovery")
+            expect(!OCRService.needsVietnameseDiacriticsPass([RecognizedTextLine(text: "Tóm tắt đơn hàng và chi tiết giao hàng", boundingBox: .zero)]),
+                   "Bug #33: already-accented Vietnamese must not re-run Tesseract")
+            expect(!OCRService.needsVietnameseDiacriticsPass([RecognizedTextLine(text: "Order Summary and Shipping Details", boundingBox: .zero)]),
+                   "Bug #33: normal English must not trigger Vietnamese pass")
+
+            // 7. Google network error fast-fails straight past googleGtx to Youdao (keeps <3s SLA)
+            OverlayTranslationService.resetRuntimeCaches()
+            final class HostLog: @unchecked Sendable {
+                private let lock = NSLock(); private var items: [String] = []
+                func add(_ h: String) { lock.withLock { items.append(h) } }
+                func all() -> [String] { lock.withLock { items } }
+            }
+            let hosts = HostLog()
+            let fastFailOut = try await OverlayTranslationService.translateBatch(
+                ["Order Summary"], targetLanguage: "zh-CN", sourcePreference: .autoGoogleFirst
+            ) { req in
+                let host = req.url?.host ?? ""
+                hosts.add(host)
+                if host.contains("google") { throw URLError(.timedOut) }
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data("<ul id=\"translateResult\"><li>订单摘要</li></ul>".utf8), resp)
+            }
+            expect(fastFailOut == ["订单摘要"], "Bug #33: fast-fail must deliver Youdao translation")
+            expect(!hosts.all().contains(where: { $0.contains("translate.googleapis.com") }),
+                   "Bug #33: URLError on clients5 must skip googleGtx to avoid double timeout stall: \(hosts.all())")
+            OverlayTranslationService.resetRuntimeCaches()
+        }
+
+        await runTest("Property [Bug #34]: Idle memory reclamation clears phrase cache & panel pool cleanly") {
+            OverlayTranslationService.resetRuntimeCaches()
+            final class Counter: @unchecked Sendable {
+                private let lock = NSLock(); private var n = 0
+                func inc() { lock.withLock { n += 1 } }
+                var val: Int { lock.withLock { n } }
+            }
+            let hits = Counter()
+            let mockTransport: OverlayTranslationService.HTTPTransport = { req in
+                hits.inc()
+                let resp = HTTPURLResponse(url: req.url!, statusCode: 200, httpVersion: nil, headerFields: nil)!
+                return (Data("<ul id=\"translateResult\"><li>内存回收测试</li></ul>".utf8), resp)
+            }
+            _ = try await OverlayTranslationService.translateBatch(["Memory Reclaim Test"], targetLanguage: "zh-CN", sourcePreference: .domesticFirst, transport: mockTransport)
+            _ = try await OverlayTranslationService.translateBatch(["Memory Reclaim Test"], targetLanguage: "zh-CN", sourcePreference: .domesticFirst, transport: mockTransport)
+            expect(hits.val == 1, "Bug #34: warm phrase cache should serve second call from RAM (hits=\(hits.val))")
+            OverlayTranslationService.purgeIdleMemory(maxIdleSeconds: 0)
+            _ = try await OverlayTranslationService.translateBatch(["Memory Reclaim Test"], targetLanguage: "zh-CN", sourcePreference: .domesticFirst, transport: mockTransport)
+            expect(hits.val == 2, "Bug #34: idle purge must clear phrase cache so memory is released (hits=\(hits.val))")
+            OverlayPanelPool.shared.evictAll()
+            expect(OverlayPanelPool.shared.pooledCount == 0, "Bug #34: OverlayPanelPool.evictAll must release all pooled fullscreen panels")
+            OverlayTranslationService.resetRuntimeCaches()
+        }
+
         if ProcessInfo.processInfo.environment["RUN_LIVE_E2E"] == "1" {
             await runTest("Regression: Multi-resolution Chinese+English OCR (Rev2) succeeds across 4 sizes with zero E5RT Code 13") {
                 for (idx, (w, h)) in [(1091, 264), (1920, 1172), (1100, 620), (800, 500)].enumerated() {

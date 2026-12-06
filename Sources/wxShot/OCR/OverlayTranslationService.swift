@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import NaturalLanguage
 
 enum OverlayTranslationSource: String, CaseIterable, Sendable {
     case domesticFirst
@@ -46,8 +47,8 @@ enum OverlayTranslationService {
 
     static let ephemeralSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 8
-        cfg.timeoutIntervalForResource = 16
+        cfg.timeoutIntervalForRequest = 4.5
+        cfg.timeoutIntervalForResource = 10
         cfg.httpMaximumConnectionsPerHost = 8
         cfg.httpCookieAcceptPolicy = .never
         cfg.httpShouldSetCookies = false
@@ -68,19 +69,31 @@ enum OverlayTranslationService {
         private var bingToken: BingToken?
         private var inFlightBingToken: Task<BingToken, Error>?
         private var phraseCache: [String: String] = [:]
+        private var lastCacheTouch: Date = .distantPast
 
         func cachedTranslation(source: String, target: String, preference: OverlayTranslationSource) -> String? {
             lock.lock(); defer { lock.unlock() }
-            return phraseCache["\(preference.rawValue)|\(target)|\(source)"]
+            if let hit = phraseCache["\(preference.rawValue)|\(target)|\(source)"] {
+                lastCacheTouch = Date()
+                return hit
+            }
+            return nil
         }
         func storeTranslations(_ pairs: [(String, String)], target: String, preference: OverlayTranslationSource) {
             lock.lock(); defer { lock.unlock() }
-            if phraseCache.count > 512 { phraseCache.removeAll(keepingCapacity: true) }
+            if phraseCache.count > 128 { phraseCache.removeAll(keepingCapacity: false) }
             for (s, d) in pairs where !d.isEmpty { phraseCache["\(preference.rawValue)|\(target)|\(s)"] = d }
+            if !pairs.isEmpty { lastCacheTouch = Date() }
+        }
+        func purgeIfIdle(maxIdleSeconds: TimeInterval = 60, now: Date = Date()) -> Bool {
+            lock.lock(); defer { lock.unlock() }
+            guard !phraseCache.isEmpty, now.timeIntervalSince(lastCacheTouch) >= maxIdleSeconds else { return false }
+            phraseCache.removeAll(keepingCapacity: false)
+            return true
         }
         func resetAll() {
             let oldTask: Task<BingToken, Error>? = lock.withLock {
-                googleCooldownUntil = nil; bingToken = nil; phraseCache.removeAll()
+                googleCooldownUntil = nil; bingToken = nil; phraseCache.removeAll(keepingCapacity: false); lastCacheTouch = .distantPast
                 let t = inFlightBingToken; inFlightBingToken = nil; return t
             }
             oldTask?.cancel()
@@ -139,6 +152,11 @@ enum OverlayTranslationService {
 
     private static let runtimeState = RuntimeProviderState()
     static func resetRuntimeCaches() { runtimeState.resetAll() }
+    static func purgeIdleMemory(maxIdleSeconds: TimeInterval = 60) {
+        if runtimeState.purgeIfIdle(maxIdleSeconds: maxIdleSeconds) {
+            ephemeralSession.flush {}
+        }
+    }
 
     static func prewarmConnection(
         preference: OverlayTranslationSource? = nil,
@@ -643,6 +661,10 @@ enum OverlayTranslationService {
     /// Ensures a translation into Chinese actually produced Chinese (and never reversed Chinese -> English
     /// or replaced foreign text with another non-Chinese string).
     static func isValidChineseTranslation(source: String, translated: String) -> Bool {
+        let trimmed = translated.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        // Reject Youdao broken inline tags (e.g. "<e:1>") or dictionary fallback ("...是什么意思").
+        if trimmed.contains("<e:") || (trimmed.hasSuffix("是什么意思") && !source.lowercased().contains("mean") && !source.contains("?")) { return false }
         var srcCJK = 0, srcKana = 0, dstCJK = 0, dstKana = 0
         for s in source.unicodeScalars {
             if isCJKIdeograph(s) { srcCJK += 1 }
@@ -720,14 +742,18 @@ enum OverlayTranslationService {
     static func shouldTranslate(_ rawText: String, targetLanguage: String) -> Bool {
         let text = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty, !looksLikePureURLOrEmail(text) else { return false }
-        var cjk = 0, latin = 0, other = 0
+        var cjk = 0, kana = 0, hangul = 0, latin = 0, other = 0
         for s in text.unicodeScalars {
             if isCJKIdeograph(s) { cjk += 1 }
+            else if (0x3040...0x30FF).contains(s.value) { kana += 1; other += 1 }
+            else if (0xAC00...0xD7AF).contains(s.value) { hangul += 1; other += 1 }
             else if isLatinLetter(s) { latin += 1 }
             else if CharacterSet.letters.contains(s) { other += 1 }
         }
         guard cjk + latin + other > 0 else { return false }
         if isChineseTarget(targetLanguage) {
+            // Japanese (contains Kana) and Korean (contains Hangul) are NEVER Chinese, even when Kanji count is high.
+            if kana > 0 || hangul > 0 { return true }
             let nonCJK = latin + other
             if (other == 0 && latin < 2) || nonCJK == 0 { return false }
             // Skip compact timestamps/metrics with no real words (e.g. "3mago", "22h", "172.6 tok/s").
@@ -884,45 +910,87 @@ enum OverlayTranslationService {
         return chunks
     }
 
+    private static func containsYoudaoUnsupportedScript(_ text: String) -> Bool {
+        text.unicodeScalars.contains { (0x0900...0x097F).contains($0.value) } // Devanagari (Hindi/Marathi) -> Bing/Google
+    }
+
     @inline(never)
     private static func translateChunkWithFallback(
         _ chunk: [String], targetLanguage: String,
         sourcePreference: OverlayTranslationSource, transport: @escaping HTTPTransport
     ) async throws -> [String] {
-        var errors: [String] = [], googleFails = 0
-        var nonChineseFallback: [String]?
+        var errors: [String] = [], googleFails = 0, skipSecondGoogle = false
         let wantChinese = isChineseTarget(targetLanguage)
+        var resolved = Array(repeating: "", count: chunk.count)
+        var softFallback = Array(repeating: "", count: chunk.count)
+        var hasSoftFallback = Array(repeating: false, count: chunk.count)
+        var unresolved = Array(chunk.indices)
+
         for provider in providerOrder(for: sourcePreference, googleInCooldown: runtimeState.isGoogleInCooldown()) {
+            guard !unresolved.isEmpty else { break }
+            if skipSecondGoogle && provider == .googleGtx { continue }
+            // Skip Youdao for scripts it cannot translate (Devanagari) so Bing/Google handle them directly.
+            let candidateIndices: [Int]
+            if provider == .youdaoMobile && wantChinese {
+                candidateIndices = unresolved.filter { !containsYoudaoUnsupportedScript(chunk[$0]) }
+                if candidateIndices.isEmpty { continue }
+            } else {
+                candidateIndices = unresolved
+            }
+            let subChunk = candidateIndices.map { chunk[$0] }
             do {
                 let res: [String]
                 switch provider {
                 case .googleClients5:
-                    res = try await translateViaGoogleClients5(chunk, targetLanguage: targetLanguage, transport: transport)
+                    res = try await translateViaGoogleClients5(subChunk, targetLanguage: targetLanguage, transport: transport)
                     runtimeState.clearGoogleCooldown()
                 case .googleGtx:
-                    res = try await translateViaGoogleGtx(chunk, targetLanguage: targetLanguage, transport: transport)
+                    res = try await translateViaGoogleGtx(subChunk, targetLanguage: targetLanguage, transport: transport)
                     runtimeState.clearGoogleCooldown()
-                case .bingCN: res = try await translateViaBingCN(chunk, targetLanguage: targetLanguage, transport: transport)
-                case .youdaoMobile: res = try await translateViaYoudaoMobile(chunk, targetLanguage: targetLanguage, transport: transport)
-                case .myMemory: res = try await translateViaMyMemory(chunk, targetLanguage: targetLanguage, transport: transport)
+                case .bingCN: res = try await translateViaBingCN(subChunk, targetLanguage: targetLanguage, transport: transport)
+                case .youdaoMobile: res = try await translateViaYoudaoMobile(subChunk, targetLanguage: targetLanguage, transport: transport)
+                case .myMemory: res = try await translateViaMyMemory(subChunk, targetLanguage: targetLanguage, transport: transport)
                 }
-                if res.count == chunk.count {
-                    if !wantChinese || zip(chunk, res).contains(where: { isValidChineseTranslation(source: $0, translated: $1) }) {
-                        return res
+                if res.count == subChunk.count {
+                    var newlyResolved = Set<Int>()
+                    for (off, origIdx) in candidateIndices.enumerated() {
+                        let outText = res[off]
+                        if !wantChinese || isValidChineseTranslation(source: chunk[origIdx], translated: outText) {
+                            resolved[origIdx] = outText
+                            newlyResolved.insert(origIdx)
+                        } else if !hasSoftFallback[origIdx] {
+                            softFallback[origIdx] = outText
+                            hasSoftFallback[origIdx] = true
+                        }
                     }
-                    // Provider returned HTTP 200 but produced zero Chinese (e.g. Youdao AUTO on unsupported language):
-                    // keep as soft fallback and let multilingual providers (Bing/Google) try.
-                    if nonChineseFallback == nil { nonChineseFallback = res }
+                    if !newlyResolved.isEmpty {
+                        unresolved.removeAll { newlyResolved.contains($0) }
+                    }
                 }
             } catch {
                 if error is CancellationError { throw error }
                 if provider == .googleClients5 || provider == .googleGtx {
-                    googleFails += 1; if googleFails >= 2 { runtimeState.markGoogleUnavailable() }
+                    googleFails += 1
+                    if provider == .googleClients5, error is URLError {
+                        // Fast-fail straight to domestic providers on Google network/timeout errors (keeps <3s SLA).
+                        skipSecondGoogle = true
+                        runtimeState.markGoogleUnavailable()
+                    } else if googleFails >= 2 {
+                        runtimeState.markGoogleUnavailable()
+                    }
                 }
                 errors.append("\(provider): \(error.localizedDescription)")
             }
         }
-        if let nonChineseFallback { return nonChineseFallback }
+        if unresolved.isEmpty { return resolved }
+        if unresolved.allSatisfy({ hasSoftFallback[$0] }) {
+            for idx in unresolved { resolved[idx] = softFallback[idx] }
+            return resolved
+        }
+        if resolved.contains(where: { !$0.isEmpty }) {
+            for idx in unresolved { resolved[idx] = hasSoftFallback[idx] ? softFallback[idx] : chunk[idx] }
+            return resolved
+        }
         throw OverlayTranslationError.allProvidersFailed(errors.joined(separator: "; "))
     }
 
@@ -953,7 +1021,7 @@ enum OverlayTranslationService {
     static func translateViaGoogleClients5(_ texts: [String], targetLanguage: String, transport: @escaping HTTPTransport) async throws -> [String] {
         var c = URLComponents(string: "https://clients5.google.com/translate_a/t")!
         c.queryItems = [URLQueryItem(name: "client", value: "dict-chrome-ex"), URLQueryItem(name: "sl", value: "auto"), URLQueryItem(name: "tl", value: targetLanguage)]
-        var req = URLRequest(url: c.url!, timeoutInterval: 4.5)
+        var req = URLRequest(url: c.url!, timeoutInterval: 1.6)
         req.httpMethod = "POST"; req.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
         req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
         req.httpBody = formEncodedPairs(texts.map { ("q", $0) }).data(using: .utf8)
@@ -982,7 +1050,7 @@ enum OverlayTranslationService {
             var c = URLComponents(string: "https://translate.googleapis.com/translate_a/single")!
             c.queryItems = [URLQueryItem(name: "client", value: "gtx"), URLQueryItem(name: "sl", value: "auto"),
                             URLQueryItem(name: "tl", value: targetLanguage), URLQueryItem(name: "dt", value: "t"), URLQueryItem(name: "q", value: text)]
-            var req = URLRequest(url: c.url!, timeoutInterval: 4.5)
+            var req = URLRequest(url: c.url!, timeoutInterval: 1.6)
             req.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
             let (data, resp) = try await transport(req); try validateHTTPResponse(resp)
             guard let parsed = parseGtxResponse(data) else { throw OverlayTranslationError.allProvidersFailed("gtx invalid JSON") }
@@ -1013,7 +1081,7 @@ enum OverlayTranslationService {
                 let pair = try await runtimeState.acquireBingToken { try await fetchBingCNToken(transport: transport) }
                 var c = URLComponents(string: "https://cn.bing.com/ttranslatev3")!
                 c.queryItems = [URLQueryItem(name: "isVertical", value: "1"), URLQueryItem(name: "IG", value: pair.0.ig), URLQueryItem(name: "IID", value: "\(pair.0.iid).\(pair.1)")]
-                var req = URLRequest(url: c.url!, timeoutInterval: 6.5)
+                var req = URLRequest(url: c.url!, timeoutInterval: 2.8)
                 req.httpMethod = "POST"; req.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
                 req.setValue("https://cn.bing.com/translator", forHTTPHeaderField: "Referer")
                 req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
@@ -1044,7 +1112,7 @@ enum OverlayTranslationService {
     }
 
     private static func fetchBingCNToken(transport: @escaping HTTPTransport) async throws -> RuntimeProviderState.BingToken {
-        var req = URLRequest(url: URL(string: "https://cn.bing.com/translator")!, timeoutInterval: 6)
+        var req = URLRequest(url: URL(string: "https://cn.bing.com/translator")!, timeoutInterval: 2.5)
         req.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
         let (data, resp) = try await transport(req); try validateHTTPResponse(resp)
         guard let html = String(data: data, encoding: .utf8), let p = parseBingBootstrapHTML(html) else {
@@ -1084,9 +1152,54 @@ enum OverlayTranslationService {
         return parts
     }
 
+    private static func detectLatinNLLanguage(_ text: String, minConfidence: Double) -> NLLanguage? {
+        guard text.count >= 6 else { return nil }
+        let rec = NLLanguageRecognizer()
+        rec.processString(text)
+        guard let dom = rec.dominantLanguage else { return nil }
+        let conf = rec.languageHypotheses(withMaximum: 1)[dom] ?? 0
+        return conf >= minConfidence ? dom : nil
+    }
+
+    static func youdaoDirectionType(for text: String, targetLanguage: String, fallbackLanguage: NLLanguage? = nil) -> String {
+        guard isChineseTarget(targetLanguage) else { return "ZH_CN2EN" }
+        var kana = 0, hangul = 0, cyrillic = 0, arabic = 0, thai = 0, vietExt = 0
+        for s in text.unicodeScalars {
+            switch s.value {
+            case 0x3040...0x30FF: kana += 1
+            case 0xAC00...0xD7AF: hangul += 1
+            case 0x0400...0x04FF: cyrillic += 1
+            case 0x0600...0x06FF, 0x0750...0x077F: arabic += 1
+            case 0x0E00...0x0E7F: thai += 1
+            case 0x1EA0...0x1EFF: vietExt += 1
+            default: break
+            }
+        }
+        if kana > 0 { return "JA2ZH_CN" }
+        if hangul > 0 { return "KR2ZH_CN" }
+        if cyrillic > 0 { return "RU2ZH_CN" }
+        if arabic > 0 { return "AR2ZH_CN" }
+        if thai > 0 { return "TH2ZH_CN" }
+        if vietExt > 0 { return "VI2ZH_CN" }
+        let lang = (text.count >= 16 ? detectLatinNLLanguage(text, minConfidence: 0.72) : nil)
+            ?? fallbackLanguage
+            ?? detectLatinNLLanguage(text, minConfidence: 0.65)
+        switch lang {
+        case .german: return "DE2ZH_CN"
+        case .italian: return "IT2ZH_CN"
+        case .french: return "FR2ZH_CN"
+        case .spanish: return "ES2ZH_CN"
+        case .portuguese: return "PT2ZH_CN"
+        case .dutch: return "NL2ZH_CN"
+        case .indonesian: return "ID2ZH_CN"
+        case .vietnamese: return "VI2ZH_CN"
+        case .english: return "EN2ZH_CN"
+        default: return "AUTO"
+        }
+    }
+
     static func translateViaYoudaoMobile(_ texts: [String], targetLanguage: String, transport: @escaping HTTPTransport) async throws -> [String] {
         let wantChinese = isChineseTarget(targetLanguage)
-        let type = wantChinese ? "AUTO" : "ZH_CN2EN"
         let segmented = texts.map(splitPipeSegments)
         let spanPlans: [[[(text: String, translate: Bool)]]] = segmented.map { pipeParts in
             pipeParts.map { part in wantChinese ? splitPreservingChineseSpans(part) : [(part, true)] }
@@ -1101,16 +1214,49 @@ enum OverlayTranslationService {
         if flatToTranslate.isEmpty {
             flatTranslated = []
         } else {
-            flatTranslated = try await runBatch(flatToTranslate, tryJoined: true, parallel: true) { text in
-                var req = URLRequest(url: URL(string: "https://m.youdao.com/translate")!, timeoutInterval: 6)
+            let chunkFallbackLang = wantChinese ? detectLatinNLLanguage(flatToTranslate.joined(separator: "\n"), minConfidence: 0.55) : nil
+            // Group by explicit Youdao direction type so mixed-script captures translate each language natively in parallel (~130ms).
+            var groupedIndices: [String: [Int]] = [:]
+            var typeOrder: [String] = []
+            for (idx, item) in flatToTranslate.enumerated() {
+                let dir = youdaoDirectionType(for: item, targetLanguage: targetLanguage, fallbackLanguage: chunkFallbackLang)
+                if groupedIndices[dir] == nil { typeOrder.append(dir) }
+                groupedIndices[dir, default: []].append(idx)
+            }
+            @Sendable
+            func sendOne(_ text: String, dir: String) async throws -> String {
+                var req = URLRequest(url: URL(string: "https://m.youdao.com/translate")!, timeoutInterval: 2.5)
                 req.httpMethod = "POST"; req.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
                 req.setValue("application/x-www-form-urlencoded; charset=utf-8", forHTTPHeaderField: "Content-Type")
-                req.httpBody = formEncodedPairs([("inputtext", text), ("type", type)]).data(using: .utf8)
+                req.httpBody = formEncodedPairs([("inputtext", text), ("type", dir)]).data(using: .utf8)
                 let (data, resp) = try await transport(req); try validateHTTPResponse(resp)
                 guard let html = String(data: data, encoding: .utf8), let parsed = parseYoudaoMobileHTML(html) else {
                     throw OverlayTranslationError.allProvidersFailed("youdaoMobile invalid HTML")
                 }
                 return parsed
+            }
+            if typeOrder.count == 1, let onlyDir = typeOrder.first {
+                flatTranslated = try await runBatch(flatToTranslate, tryJoined: true, parallel: true) { text in
+                    try await sendOne(text, dir: onlyDir)
+                }
+            } else {
+                flatTranslated = try await withThrowingTaskGroup(of: ([Int], [String]).self) { group in
+                    for dir in typeOrder {
+                        let idxs = groupedIndices[dir] ?? []
+                        let sub = idxs.map { flatToTranslate[$0] }
+                        group.addTask {
+                            let res = try await runBatch(sub, tryJoined: true, parallel: true) { text in
+                                try await sendOne(text, dir: dir)
+                            }
+                            return (idxs, res)
+                        }
+                    }
+                    var merged = Array(repeating: "", count: flatToTranslate.count)
+                    for try await (idxs, res) in group {
+                        for (off, origIdx) in idxs.enumerated() where off < res.count { merged[origIdx] = res[off] }
+                    }
+                    return merged
+                }
             }
         }
         var out: [String] = []
@@ -1160,7 +1306,7 @@ enum OverlayTranslationService {
             var c = URLComponents(string: "https://api.mymemory.translated.net/get")!
             c.queryItems = [URLQueryItem(name: "q", value: text),
                             URLQueryItem(name: "langpair", value: "\(inferSourceLanguage(for: text, targetLanguage: targetLanguage))|\(targetLanguage)")]
-            var req = URLRequest(url: c.url!, timeoutInterval: 6)
+            var req = URLRequest(url: c.url!, timeoutInterval: 2.5)
             req.setValue(browserUserAgent, forHTTPHeaderField: "User-Agent")
             let (data, resp) = try await transport(req); try validateHTTPResponse(resp)
             guard let out = parseMyMemoryResponse(data) else { throw OverlayTranslationError.allProvidersFailed("mymemory invalid JSON") }
@@ -1249,7 +1395,8 @@ private extension Character {
     var isCJKOrPunctuation: Bool {
         unicodeScalars.contains { s in
             switch s.value {
-            case 0x3000...0x303F, 0x3040...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xAC00...0xD7AF, 0xFF00...0xFFEF: return true
+            // Chinese/Japanese/Thai scripts & full-width CJK punctuation have no inter-word spaces (Korean Hangul uses spaces).
+            case 0x0E00...0x0E7F, 0x3000...0x303F, 0x3040...0x30FF, 0x3400...0x4DBF, 0x4E00...0x9FFF, 0xFF00...0xFFEF: return true
             default: return false
             }
         }
